@@ -342,13 +342,15 @@ export function buildEmail(kind: NudgeKind, t: NudgeTeacher, today: string, s: E
 // there when someone clicks Approve, so what is sent is exactly what the card shows.
 
 export const ACTION_PREFIX = 'lapse_nudge_';
-export const ACTION = { approve: 'lapse_nudge_approve', edit: 'lapse_nudge_edit', skip: 'lapse_nudge_skip', never: 'lapse_nudge_never', schoolSkip: 'lapse_nudge_school_skip' } as const;
+export const ACTION = { approve: 'lapse_nudge_approve', edit: 'lapse_nudge_edit', skip: 'lapse_nudge_skip', never: 'lapse_nudge_never', schoolSkip: 'lapse_nudge_school_skip', reason: 'lapse_nudge_reason' } as const;
 export const EDIT_MODAL = 'lapse_nudge_edit_modal';
 const SUBJECT_BLOCK = 'lapse_nudge_subject';
 const BODY_BLOCK = 'lapse_nudge_body';
 const ACTIONS_BLOCK = 'lapse_nudge_actions';
 const CONTEXT_BLOCK = 'lapse_nudge_context';
 const DRAFT_NOTE_BLOCK = 'lapse_nudge_draft_note';
+const REASON_BLOCK = 'lapse_nudge_reason';
+const EDITED_MARK = ':pencil2: Edited by';
 const CONTEXT_TITLE = '*What Close says*';
 export const MAX_BODY = 2900; // a Slack section holds 3,000 characters
 
@@ -365,6 +367,7 @@ export interface CardData {
   n: number; // sessions this year
   days: number; // days since the last session, when the card was made
   st?: string; // the teacher's state, when the feed gave one
+  e?: 1; // someone saved an edit to the drafted email
 }
 
 export function cardData(t: NudgeTeacher, kind: NudgeKind, leadId: string, today: string): CardData {
@@ -380,7 +383,7 @@ export function parseCardData(value: unknown): CardData | null {
   try {
     const d = JSON.parse(String(value));
     const ok = d && typeof d === 'object' && text(d.t) && KINDS.includes(d.k) && isDate(d.l) && text(d.lead) && EMAIL_RE.test(String(d.to));
-    return ok ? { t: String(d.t), s: text(d.s), k: d.k, l: d.l.slice(0, 10), lead: String(d.lead), to: String(d.to).toLowerCase(), name: text(d.name), school: text(d.school), n: count(d.n), days: count(d.days), ...(stateCode(d.st) ? { st: stateCode(d.st) } : {}) } : null;
+    return ok ? { t: String(d.t), s: text(d.s), k: d.k, l: d.l.slice(0, 10), lead: String(d.lead), to: String(d.to).toLowerCase(), name: text(d.name), school: text(d.school), n: count(d.n), days: count(d.days), ...(stateCode(d.st) ? { st: stateCode(d.st) } : {}), ...(d.e ? { e: 1 as const } : {}) } : null;
   } catch {
     return null;
   }
@@ -462,7 +465,7 @@ export function readCardExtras(blocks: unknown): CardExtras {
 // Whether the card still has its buttons. A card someone already acted on has none, which is how
 // a second click (from a Slack window still showing the old card) is told apart.
 export function cardIsOpen(blocks: unknown): boolean {
-  return (Array.isArray(blocks) ? blocks : []).some((b: any) => b?.type === 'actions' && (b.elements ?? []).some((e: any) => String(e?.action_id ?? '').startsWith(ACTION_PREFIX)));
+  return (Array.isArray(blocks) ? blocks : []).some((b: any) => b?.type === 'actions' && b.block_id !== REASON_BLOCK && (b.elements ?? []).some((e: any) => String(e?.action_id ?? '').startsWith(ACTION_PREFIX)));
 }
 
 // What a card becomes once someone has dealt with it: one line, who it was for, and (when an
@@ -473,6 +476,44 @@ export function doneBlocks(headline: string, d: CardData, email?: NudgeEmail): a
     ...(email ? [{ type: 'section', text: { type: 'plain_text', text: `${email.subject}\n\n${email.body}`.slice(0, 3000), emoji: false } }] : []),
   ];
 }
+
+// ---- why a card was skipped (optional, one click) ----
+//
+// After Skip, the card offers these. A click records a second `skipped` row with the note
+// `reason:<key>`, so later we can tell a draft that read badly from a teacher who shouldn't be
+// emailed. They are not the card's own buttons: cardIsOpen ignores them.
+
+export const SKIP_REASONS = [
+  { key: 'wrong_teacher', label: 'Wrong teacher to email' },
+  { key: 'timing', label: 'Bad timing' },
+  { key: 'wording', label: 'Draft needs work' },
+  { key: 'other', label: 'Other reason' },
+] as const;
+export type SkipReason = (typeof SKIP_REASONS)[number]['key'];
+
+export function skipReasonFromAction(actionId: unknown): (typeof SKIP_REASONS)[number] | null {
+  const id = String(actionId ?? '');
+  if (!id.startsWith(`${ACTION.reason}_`)) return null;
+  return SKIP_REASONS.find((r) => r.key === id.slice(ACTION.reason.length + 1)) ?? null;
+}
+
+export function skipReasonBlocks(d: CardData): any[] {
+  const value = JSON.stringify(d);
+  return [
+    { type: 'context', elements: [{ type: 'mrkdwn', text: 'Why skip? Optional, it helps improve the drafts.' }] },
+    { type: 'actions', block_id: REASON_BLOCK, elements: SKIP_REASONS.map((r) => button(r.label, `${ACTION.reason}_${r.key}`, value)) },
+  ];
+}
+
+// Whether a done card still offers the skip reasons (they go once one is picked).
+export const asksSkipReason = (blocks: unknown) => (Array.isArray(blocks) ? blocks : []).some((b: any) => b?.block_id === REASON_BLOCK);
+
+// Whether the card shows an edit someone saved (cards edited before `e` existed carry only the note).
+export function cardWasEdited(d: CardData, blocks: unknown): boolean {
+  if (d.e) return true;
+  return (Array.isArray(blocks) ? blocks : []).some((b: any) => b?.type === 'context' && (b.elements ?? []).some((e: any) => typeof e?.text === 'string' && e.text.startsWith(EDITED_MARK)));
+}
+export const editedNote = (who: string) => `${EDITED_MARK} ${who}`;
 
 // ---- the card for a whole school that went quiet ----
 //

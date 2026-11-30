@@ -2,7 +2,7 @@ import { CloseEmailRow, CloseUser, closeErrorText, closeLeadUrl, createLeadEmail
 import { fetchMessageBlocks, notifyClickerViaResponseUrl, openModal, postEphemeral, postInfoNote, updateMessage, updateViaResponseUrl } from './slack';
 import { stateTimeZone } from './teacherNudges';
 import { NudgeRecord, nudgeMode, recordNudge, senderEmail, senderLabel, senderName } from './lapseNudges';
-import { ACTION, ACTION_PREFIX, CardData, CardExtras, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, cardBlocks, cardIsOpen, contactedSince, doneBlocks, editModal, outsideSendHours, parseCardData, parseSchoolCardData, readCardEmail, readCardExtras, readEditModal, stateFromNces } from './lapseNudgeRules';
+import { ACTION, ACTION_PREFIX, CardData, CardExtras, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, asksSkipReason, cardBlocks, cardIsOpen, cardWasEdited, contactedSince, doneBlocks, editModal, editedNote, outsideSendHours, parseCardData, parseSchoolCardData, readCardEmail, readCardExtras, readEditModal, skipReasonBlocks, skipReasonFromAction, stateFromNces } from './lapseNudgeRules';
 import { SlackActionPayload } from './types';
 
 // What happens when someone clicks a button on a check-in card (src/lapseNudges.ts posts them).
@@ -69,6 +69,20 @@ export async function handleLapseNudgeAction(
   }
   const d = parseCardData(action.value);
   if (!d) { await deps.tellClicker(url, ':warning: Could not read this card. Nothing was done.'); return; }
+  const reason = skipReasonFromAction(action.action_id);
+  if (reason) {
+    // Optional, after Skip: the card is already done, so it is not "open". Once only.
+    if (!asksSkipReason(payload.message?.blocks)) { await deps.tellClicker(url, ':information_source: A reason was already picked for this card.'); return; }
+    const by = payload.user?.id ? `<@${payload.user.id}>` : 'a teammate';
+    const r: NudgeRecord = { teacher_id: d.t, nces_school_id: d.s, kind: d.k, action: 'skipped', lapse_started_on: d.l, ...(payload.message?.ts ? { slack_ts: payload.message.ts } : {}), actor: payload.user?.name || payload.user?.username || payload.user?.id || 'unknown', note: `reason:${reason.key}` };
+    try { await deps.recordNudge(r); } catch (err) {
+      console.error(`[lapseNudges] recording the skip reason for teacher ${d.t} failed:`, closeErrorText(err));
+      await deps.tellClicker(url, ':warning: Could not record the reason. Try again in a minute.');
+      return;
+    }
+    await deps.updateCard(url, 'Skipped', doneBlocks(`:next_track_button: *Skipped* · reason: ${reason.label} (${by})`, d));
+    return;
+  }
   if (!cardIsOpen(payload.message?.blocks)) {
     console.warn(`[lapseNudges] click on a card already dealt with ignored: ${action.action_id} teacher=${d.t}`);
     await deps.tellClicker(url, `:information_source: This check-in for ${d.name} was already dealt with. This click was ignored.`);
@@ -94,7 +108,7 @@ export async function handleLapseNudgeAction(
         return;
       }
       const headline = never ? `:no_entry_sign: *Never nudge this teacher*, set by ${who}` : `:next_track_button: *Skipped* by ${who}`;
-      await deps.updateCard(url, never ? 'Never nudge this teacher' : 'Skipped', doneBlocks(headline, d));
+      await deps.updateCard(url, never ? 'Never nudge this teacher' : 'Skipped', never ? doneBlocks(headline, d) : [...doneBlocks(headline, d), ...skipReasonBlocks(d)]);
       return;
     }
 
@@ -117,7 +131,7 @@ export async function handleLapseNudgeAction(
       if (sending.has(key)) { await deps.tellClicker(url, ':information_source: This check-in is already being sent. This click was ignored.'); return; }
       sending.add(key);
       try {
-        await approve(d, email, { url, ts, who, mode, extras: readCardExtras(payload.message?.blocks) }, deps, row, tryRecord);
+        await approve(d, email, { url, ts, who, mode, extras: readCardExtras(payload.message?.blocks), edited: cardWasEdited(d, payload.message?.blocks) }, deps, row, tryRecord);
       } finally {
         sending.delete(key);
       }
@@ -132,7 +146,7 @@ export async function handleLapseNudgeAction(
 async function approve(
   d: CardData,
   email: NudgeEmail,
-  c: { url: string; ts: string; who: string; mode: NudgeMode; extras: CardExtras },
+  c: { url: string; ts: string; who: string; mode: NudgeMode; extras: CardExtras; edited: boolean },
   deps: NudgeActionDeps,
   row: (act: NudgeAction, note?: string) => NudgeRecord,
   tryRecord: (r: NudgeRecord) => Promise<boolean>,
@@ -166,7 +180,8 @@ async function approve(
     return;
   }
   // A Close draft is recorded as "sent" too: from here on it is in the sender's hands.
-  const recorded = await tryRecord(row('sent', draft ? 'close draft' : undefined));
+  // With the email as sent and whether it was edited: the drafted row holds the original.
+  const recorded = await tryRecord({ ...row('sent', draft ? 'close draft' : undefined), subject: email.subject, body: email.body, edited: c.edited });
   let headline = draft ? `:memo: *Saved as a draft for ${senderName()}* by ${c.who}` : `:white_check_mark: *Sent* by ${c.who}`;
   if (!recorded) {
     headline += '\n:warning: This could not be recorded in the nudge log, so the job may suggest it again. Skip that card if it does.';
@@ -203,5 +218,5 @@ export async function applyLapseNudgeEdit(payload: any, deps: NudgeActionDeps = 
     return;
   }
   const who = payload?.user?.id ? `<@${payload.user.id}>` : 'a teammate';
-  await deps.updateMessage(edit.channel, edit.ts, `Check-in for ${edit.d.name} at ${edit.d.school} (edited)`, cardBlocks(edit.d, edit.email, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(edit.d.lead), ...readCardExtras(current), note: `:pencil2: Edited by ${who}` }));
+  await deps.updateMessage(edit.channel, edit.ts, `Check-in for ${edit.d.name} at ${edit.d.school} (edited)`, cardBlocks({ ...edit.d, e: 1 }, edit.email, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(edit.d.lead), ...readCardExtras(current), note: editedNote(who) }));
 }
