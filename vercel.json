@@ -3,27 +3,80 @@
   "buildCommand": "",
   "outputDirectory": ".",
   "functions": {
-    "api/webhook.ts": { "maxDuration": 60 },
-    "api/slack-action.ts": { "maxDuration": 60 },
-    "api/cleanup-holds.ts": { "maxDuration": 60 },
-    "api/send-reminders.ts": { "maxDuration": 60 },
-    "api/sync-calendly-bookings.ts": { "maxDuration": 60 },
-    "api/send-followups.ts": { "maxDuration": 120 },
-    "api/send-teacher-nudges.ts": { "maxDuration": 60 },
-    "api/send-remy-followups.ts": { "maxDuration": 120 },
-    "api/sync-close.ts": { "maxDuration": 120 },
-    "api/sync-usage-health.ts": { "maxDuration": 120 },
-    "api/send-lapse-nudges.ts": { "maxDuration": 120 }
+    "api/webhook.ts": {
+      "maxDuration": 60
+    },
+    "api/slack-action.ts": {
+      "maxDuration": 60
+    },
+    "api/cleanup-holds.ts": {
+      "maxDuration": 60
+    },
+    "api/send-reminders.ts": {
+      "maxDuration": 60
+    },
+    "api/sync-calendly-bookings.ts": {
+      "maxDuration": 60
+    },
+    "api/send-followups.ts": {
+      "maxDuration": 120
+    },
+    "api/send-teacher-nudges.ts": {
+      "maxDuration": 60
+    },
+    "api/send-remy-followups.ts": {
+      "maxDuration": 120
+    },
+    "api/sync-close.ts": {
+      "maxDuration": 120
+    },
+    "api/sync-usage-health.ts": {
+      "maxDuration": 120
+    },
+    "api/send-lapse-nudges.ts": {
+      "maxDuration": 120
+    }
   },
   "crons": [
-    { "path": "/api/cleanup-holds", "schedule": "0 * * * *" },
-    { "path": "/api/send-reminders", "schedule": "*/15 * * * *" },
-    { "path": "/api/sync-calendly-bookings", "schedule": "*/15 * * * *" },
-    { "path": "/api/send-followups", "schedule": "20 * * * *" },
-    { "path": "/api/send-teacher-nudges", "schedule": "40 * * * *" },
-    { "path": "/api/send-remy-followups", "schedule": "45 12-22 * * 1-5" },
-    { "path": "/api/sync-close", "schedule": "5,20,35,50 * * * *" },
-    { "path": "/api/sync-usage-health", "schedule": "30 12 * * *" },
-    { "path": "/api/send-lapse-nudges", "schedule": "0 16 * * 2-4" }
+    {
+      "path": "/api/cleanup-holds",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/send-reminders",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/sync-calendly-bookings",
+      "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/send-followups",
+      "schedule": "20 * * * *"
+    },
+    {
+      "path": "/api/send-teacher-nudges",
+      "schedule": "40 * * * *"
+    },
+    {
+      "path": "/api/send-remy-followups",
+      "schedule": "45 12-22 * * 1-5"
+    },
+    {
+      "path": "/api/sync-close",
+      "schedule": "5,20,35,50 * * * *"
+    },
+    {
+      "path": "/api/sync-usage-health",
+      "schedule": "30 12 * * *"
+    },
+    {
+      "path": "/api/send-lapse-nudges",
+      "schedule": "0 16 * * 2-4"
+    },
+    {
+      "path": "/api/send-lapse-nudges",
+      "schedule": "5 8 30 11 *"
+    }
   ]
 }
