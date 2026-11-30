@@ -261,7 +261,7 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
     }
     const active = await deps.activeDealLeadIds();
 
-    const schoolCards = schoolCardsThisWeek(teachers, today);
+    const schoolCards = schoolCardsThisWeek(teachers, today, mode);
     const recentIso = `${addDays(today, -RECENT_CONTACT_DAYS)}T00:00:00Z`;
     const record = async (t: NudgeTeacher, kind: NudgeKind, action: NudgeAction, extra: Partial<NudgeRecord> = {}) => {
       try {

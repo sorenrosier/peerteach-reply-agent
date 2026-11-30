@@ -237,12 +237,15 @@ export const heldOutLogged = (t: NudgeTeacher) => t.nudges.some((n) => n.action 
 
 // Cards already made this Mon-Sun week, per school (normalised NCES). A card that was drafted and
 // then sent has two rows and counts once. Only teachers the feed returned can be counted.
-export function schoolCardsThisWeek(teachers: NudgeTeacher[], today: string): Map<string, number> {
+// `mode`: preview cards count only while still previewing. Once cards can be sent, a preview
+// was never outreach, and counting it would hold back the first real cards of the week.
+export function schoolCardsThisWeek(teachers: NudgeTeacher[], today: string, mode: NudgeMode = 'preview'): Map<string, number> {
   const monday = weekStart(today);
   const out = new Map<string, number>();
+  const counted = mode === 'preview' ? ['drafted', 'sent', 'previewed'] : ['drafted', 'sent'];
   for (const t of teachers) {
     // A previewed outcome ("v2:<situation>:...") had no teacher card, so it doesn't count.
-    const cards = new Set(t.nudges.filter((n) => n.day >= monday && ['drafted', 'sent', 'previewed'].includes(n.action) && !(n.action === 'previewed' && n.note.startsWith(`${PREVIEW_VERSION}:`))).map((n) => `${n.kind}|${n.lapse}`));
+    const cards = new Set(t.nudges.filter((n) => n.day >= monday && counted.includes(n.action) && !(n.action === 'previewed' && n.note.startsWith(`${PREVIEW_VERSION}:`))).map((n) => `${n.kind}|${n.lapse}`));
     if (cards.size) out.set(t.schoolKey, (out.get(t.schoolKey) ?? 0) + cards.size);
   }
   return out;

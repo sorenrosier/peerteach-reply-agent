@@ -270,6 +270,9 @@ async function main() {
     const b = teacher({ teacher_id: 'b', nudges: [nudge('first', 'drafted', '2026-12-06T16:00:00Z'), nudge('first', 'skipped', '2026-12-08T16:00:00Z')] }); // drafted on Sunday: last week
     const c = teacher({ teacher_id: 'c', nces_school_id: '888', nudges: [nudge('first', 'previewed', '2026-12-07T16:00:00Z')] });
     assert.deepStrictEqual([...schoolCardsThisWeek([a, b, c], TODAY)], [['63513007356', 1], ['888', 1]]);
+    // Once cards can be sent, a preview was never outreach: it does not use up the week.
+    assert.deepStrictEqual([...schoolCardsThisWeek([a, b, c], TODAY, 'live')], [['63513007356', 1]]);
+    assert.deepStrictEqual([...schoolCardsThisWeek([a, b, c], TODAY, 'draft')], [['63513007356', 1]]);
   });
   await check('run: at most 2 cards per school per week, longest lapsed first, the rest wait', async () => {
     process.env.LAPSE_NUDGE_MODE = 'live';
