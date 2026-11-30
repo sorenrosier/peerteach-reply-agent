@@ -25,6 +25,12 @@ export const SUBJECT = 'Checking in on PeerTeach';
 // change to how drafts are made can be previewed once more (v1: the fixed templates; v2: drafts
 // from Close context, 2026-11-29).
 export const PREVIEW_VERSION = 'v2';
+// A preview row made the current way: a check-in card ("v2"), or an outcome shown but not acted on
+// ("v2:<situation>:<reason>", e.g. "v2:pilot_ended:..."). A row with no note (written before notes
+// existed) is not current.
+export const isCurrentPreview = (n: Pick<NudgeRow, 'action' | 'note'>) => n.action === 'previewed' && (n.note === PREVIEW_VERSION || n.note.startsWith(`${PREVIEW_VERSION}:`));
+// The note on a preview row for an outcome that, outside preview, is a `skipped` row.
+export const previewOutcomeNote = (situation: string, reason: string) => `${PREVIEW_VERSION}:${situation}:${reason}`.slice(0, 300);
 
 export type NudgeKind = 'first' | 'second';
 export type NudgeAction = 'previewed' | 'drafted' | 'sent' | 'skipped' | 'held_out' | 'opted_out' | 'failed';
@@ -202,8 +208,10 @@ export function verdict(t: NudgeTeacher, ctx: RuleContext): Verdict {
   if (firstSent && firstSent.day > addDays(ctx.today, -quietDays(ctx.today, SECOND_AFTER_DAYS))) return { skip: 'second check-in not due yet' };
   if (has(kind, 'skipped')) return { skip: 'skipped by a person' };
   // A preview is not a card anyone can send from, so it only holds a teacher back while the job
-  // is still in preview mode, and only when it was made the current way (PREVIEW_VERSION).
-  if (ctx.mode === 'preview' && lapse.some((n) => n.kind === kind && n.action === 'previewed' && n.note === PREVIEW_VERSION)) return { skip: 'already previewed' };
+  // is still in preview mode, and only when it was made the current way (PREVIEW_VERSION). That
+  // includes outcomes previewed without a card (pilot ended, whole school quiet): in draft or live
+  // they are decided again for real.
+  if (ctx.mode === 'preview' && lapse.some((n) => n.kind === kind && isCurrentPreview(n))) return { skip: 'already previewed' };
   const drafted = lapse.filter((n) => n.kind === kind && n.action === 'drafted').pop();
   if (drafted && daysBetween(drafted.day, ctx.today) < WAITING_CARD_DAYS) return { skip: 'card already waiting' };
   return firstSent ? { kind, firstSentAt: firstSent.createdAt } : { kind };
@@ -233,7 +241,8 @@ export function schoolCardsThisWeek(teachers: NudgeTeacher[], today: string): Ma
   const monday = weekStart(today);
   const out = new Map<string, number>();
   for (const t of teachers) {
-    const cards = new Set(t.nudges.filter((n) => n.day >= monday && ['drafted', 'sent', 'previewed'].includes(n.action)).map((n) => `${n.kind}|${n.lapse}`));
+    // A previewed outcome ("v2:<situation>:...") had no teacher card, so it doesn't count.
+    const cards = new Set(t.nudges.filter((n) => n.day >= monday && ['drafted', 'sent', 'previewed'].includes(n.action) && !(n.action === 'previewed' && n.note.startsWith(`${PREVIEW_VERSION}:`))).map((n) => `${n.kind}|${n.lapse}`));
     if (cards.size) out.set(t.schoolKey, (out.get(t.schoolKey) ?? 0) + cards.size);
   }
   return out;

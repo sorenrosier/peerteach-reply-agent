@@ -404,7 +404,7 @@ async function main() {
     // Emails are looked up on the school lead and its district lead, for the last 14 days.
     assert.deepStrictEqual(f.emailCalls.filter((c) => c.since === RECENT), [{ leadId: 'lead_bollinger', since: RECENT }, { leadId: 'lead_district', since: RECENT }, { leadId: 'lead_own_deal', since: RECENT }]);
     // For the draft, the same leads are read back 12 months (was the teacher ever emailed).
-    assert.deepStrictEqual(f.emailCalls.filter((c) => c.since !== RECENT).map((c) => [c.leadId, c.since]), [['lead_bollinger', '2025-12-09T00:00:00Z'], ['lead_district', '2025-12-09T00:00:00Z'], ['lead_own_deal', '2025-12-09T00:00:00Z']]);
+    assert.deepStrictEqual(f.emailCalls.filter((c) => c.since !== RECENT).map((c) => [c.leadId, c.since]).sort(), [['lead_bollinger', '2025-12-09T00:00:00Z'], ['lead_district', '2025-12-09T00:00:00Z'], ['lead_own_deal', '2025-12-09T00:00:00Z']]);
   });
   await check('run: in touch in the last 14 days (either direction, school or district lead) waits and records nothing', async () => {
     const cases: Array<Record<string, CloseEmailRow[]>> = [
@@ -1113,6 +1113,87 @@ async function main() {
     const c = click(ACTION.approve, tpl);
     await handleLapseNudgeAction(c.action, c.payload, h.deps, 'live', NOON);
     assert.deepStrictEqual(readCardExtras(lastCard(h).blocks), { contextLines: ['Deal active'], draftNote: TEMPLATE_FAILED_CHECKS });
+  });
+
+
+  // ---- preview decides nothing; a missing note is an old row ----
+  await check('note: a nudge row with note missing or null is an old row (it never blocks a v2 preview)', () => {
+    const t = teacher({ nudges: [{ ...nudge('first', 'previewed', '2026-11-28T16:00:00Z'), note: null }] });
+    assert.strictEqual(t.nudges[0].note, '');
+    assert.deepStrictEqual(verdict(t, { today: TODAY, mode: 'preview', excludedTeacherIds: new Set() }), { kind: 'first' });
+  });
+  await check('preview: pilot_ended / known_reason are recorded as previewed "v2:<situation>:<reason>", shown in the summary, and decided again in draft or live', async () => {
+    delete process.env.LAPSE_NUDGE_MODE;
+    for (const situation of ['pilot_ended', 'known_reason']) {
+      const f = fake([raw()], { callModel: async () => answer({ situation, reason: 'Pilot ended in October per Close notes', subject: '', body: '' }) });
+      const r = await runLapseNudges({ now: WED }, f.deps);
+      assert.deepStrictEqual([r.mode, r.cards, r.notDrafted, f.cards.length], ['preview', 0, 1, 0]);
+      assert.deepStrictEqual(f.rows.map((x) => [x.action, x.note]), [['previewed', `v2:${situation}:Pilot ended in October per Close notes`]]);
+      assert.ok(f.reports[0].includes('Not drafted: Melissa Wright (Bollinger Canyon Elementary), pilot ended in October per Close notes.'));
+      const row = nudge('first', 'previewed', '2026-12-09T16:00:00Z', '2026-10-28', f.rows[0].note);
+      assert.deepStrictEqual(rule({ nudges: [row] }, TODAY, 'preview'), { skip: 'already previewed' });
+      assert.deepStrictEqual(rule({ nudges: [row] }, TODAY, 'draft'), { kind: 'first' });
+      assert.deepStrictEqual(rule({ nudges: [row] }, TODAY, 'live'), { kind: 'first' });
+      assert.strictEqual(schoolCardsThisWeek([teacher({ nudges: [row] })], TODAY).size, 0); // no teacher card was posted
+    }
+    // Live, the same answer is a skipped row (permanent for the lapse).
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const g = fake([raw()], { callModel: async () => answer({ situation: 'pilot_ended', reason: 'Pilot ended', subject: '', body: '' }) });
+    await runLapseNudges({ now: WED }, g.deps);
+    assert.deepStrictEqual(g.rows.map((x) => [x.action, x.note]), [['skipped', 'pilot_ended: Pilot ended']]);
+  });
+  await check('preview: a whole school that went quiet is a previewed row per teacher; one card per lapse in preview; live decides it again for real', async () => {
+    delete process.env.LAPSE_NUDGE_MODE;
+    const two = [raw(), raw({ teacher_id: '101', first_name: 'Jon', last_name: 'Park', email: 'jpark@srvusd.net', last_session_date: '2026-10-20' })];
+    const quiet = (ts: any[]) => ({ ok: true, teachers: ts.map((t) => ({ teacher_id: t.teacher_id, nces_school_id: t.nces_school_id, sessions_year: 7, sessions_window: 0, last_session_date: t.last_session_date })) });
+    const f = fake(two, { fetchHealth: async () => quiet(two) });
+    const r = await runLapseNudges({ now: WED }, f.deps);
+    assert.deepStrictEqual([r.schoolCards, f.cards.length], [1, 1]);
+    assert.deepStrictEqual(f.rows.map((x) => [x.teacher_id, x.action, x.note]), [['101', 'previewed', 'v2:school_stopped:whole school went quiet'], ['100', 'previewed', 'v2:school_stopped:whole school went quiet']]);
+    const shown = (t: any) => ({ ...t, nudges: [nudge('first', 'previewed', '2026-12-09T16:00:00Z', t.last_session_date, 'v2:school_stopped:whole school went quiet')] });
+    const three = [shown(two[0]), shown(two[1]), raw({ teacher_id: '102', first_name: 'Lee', last_name: 'Ng', email: 'lng@srvusd.net', last_session_date: '2026-10-25' })];
+    // Preview again: the two are held back, the new one gets a row but no second school card.
+    const g = fake(three, { fetchHealth: async () => quiet(three) });
+    const r2 = await runLapseNudges({ now: new Date('2026-12-10T16:00:00Z') }, g.deps);
+    assert.deepStrictEqual([r2.schoolCards, g.cards.length, g.rows.map((x) => [x.teacher_id, x.action])], [0, 0, [['102', 'previewed']]]);
+    // Live: the preview rows decide nothing, so all three are decided now and one real card goes up.
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const h = fake(three, { fetchHealth: async () => quiet(three) });
+    const r3 = await runLapseNudges({ now: new Date('2026-12-10T16:00:00Z') }, h.deps);
+    assert.deepStrictEqual([r3.schoolCards, h.cards.length], [1, 1]);
+    assert.deepStrictEqual(h.rows.map((x) => [x.teacher_id, x.action, x.note]), [['101', 'skipped', 'school_stopped'], ['102', 'skipped', 'school_stopped'], ['100', 'skipped', 'school_stopped']]);
+  });
+
+  // ---- drafting several teachers at a time ----
+  await check('time budget: 10 teachers with a 15s model finish inside the budget 4 at a time, posted and logged longest lapsed first; one at a time, half wait', async () => {
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const ten = Array.from({ length: 10 }, (_, i) => raw({ teacher_id: `t${i}`, first_name: 'Melissa', email: `t${i}@x.org`, nces_school_id: `00000000100${i}`, nces_district_id: null, last_session_date: `2026-10-${String(20 - i).padStart(2, '0')}` }));
+    const leads = ten.map((t, i) => row(`lead_${i}`, `School ${i}`, '2025-01-01T00:00:00Z', { cf_school: t.nces_school_id }));
+    for (const [concurrency, cards, deferred, clockEnd] of [[4, 10, 0, 45_000], [1, 5, 5, 75_000]]) {
+      let v = 0; // a virtual clock: a model call takes 15s of it, calls at the same time overlap
+      let inFlight = 0, most = 0;
+      const f = fake(ten, {
+        listLeads: async () => leads, activeDealLeadIds: async () => new Set(leads.map((l) => l.id)),
+        callModel: async (p) => { const start = v; inFlight++; most = Math.max(most, inFlight); await new Promise((r) => setTimeout(r, 5)); inFlight--; v = Math.max(v, start + 15_000); return goodModel(p); },
+      });
+      const r = await runLapseNudges({ now: WED, clock: () => v, concurrency }, f.deps);
+      assert.deepStrictEqual([r.ok, r.cards, r.deferred, v, most], [true, cards, deferred, clockEnd, concurrency], `concurrency ${concurrency}`);
+      const order = ten.map((t) => t.teacher_id).reverse().slice(0, cards); // t9 lapsed longest
+      assert.deepStrictEqual(f.cards.map((c) => parseCardData(actionIdsValue(c.blocks))!.t), order);
+      assert.deepStrictEqual(f.rows.map((x) => x.teacher_id), order);
+    }
+  });
+  await check('concurrency keeps the school limit: a third teacher at a school waits only if two cards are really posted', async () => {
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const three = ['a', 'b', 'c'].map((id, i) => raw({ teacher_id: id, email: `${id}@srvusd.net`, last_session_date: `2026-10-0${i + 1}` }));
+    // The longest lapsed turns out pilot_ended: the third still gets a card.
+    const f = fake(three, { callModel: async (p) => (p.messages[0].content.includes('Teacher email: a@') ? answer({ situation: 'known_reason', reason: 'On leave', subject: '', body: '' }) : goodModel(p)) });
+    const r = await runLapseNudges({ now: WED }, f.deps);
+    assert.deepStrictEqual([r.cards, r.notDrafted, r.waitingSchoolLimit], [2, 1, 0]);
+    assert.deepStrictEqual(f.rows.map((x) => [x.teacher_id, x.action]), [['a', 'skipped'], ['b', 'drafted'], ['c', 'drafted']]);
+    const g = fake(three);
+    const r2 = await runLapseNudges({ now: WED }, g.deps);
+    assert.deepStrictEqual([r2.cards, r2.waitingSchoolLimit, g.prompts.length], [2, 1, 2]); // the third was never sent to the model
   });
 
   // ---- shared with the health job ----
