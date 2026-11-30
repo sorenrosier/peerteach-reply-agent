@@ -111,6 +111,9 @@ export interface NudgeRecord {
   slack_ts?: string;
   actor?: string;
   note?: string;
+  subject?: string; // drafted and sent rows: the email text, so drafts can be compared with what went out
+  body?: string;
+  edited?: boolean; // sent rows: someone edited the draft first
 }
 
 interface CandidateQuery { since: string; last_before: string }
@@ -447,7 +450,7 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
         if (outcome.source === 'template') result.templateDrafts++;
         const ts = await deps.postCard(cardBlocks(data, outcome.email!, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(lead.id), contextLines: outcome.contextLines, draftNote: outcome.draftNote }), `Check-in for ${data.name} at ${data.school}`);
         if (!ts) throw new Error(`Slack did not accept the card for teacher ${t.teacherId}, so the run stopped`);
-        await record(t, kind, mode === 'preview' ? 'previewed' : 'drafted', { slack_ts: ts, actor: 'job', ...(mode === 'preview' ? { note: PREVIEW_VERSION } : {}) });
+        await record(t, kind, mode === 'preview' ? 'previewed' : 'drafted', { slack_ts: ts, actor: 'job', ...(mode === 'preview' ? { note: PREVIEW_VERSION } : { subject: outcome.email!.subject, body: outcome.email!.body }) });
         schoolCards.set(t.schoolKey, (schoolCards.get(t.schoolKey) ?? 0) + 1);
         result.cards++;
         result[kind]++;

@@ -31,6 +31,8 @@ import {
   summaryLine,
   verdict,
   whenPhrase,
+  SKIP_REASONS,
+  skipReasonFromAction,
 } from '../src/lapseNudgeRules';
 import { LapseNudgeDeps, NudgeRecord, runLapseNudges } from '../src/lapseNudges';
 import type { CheckinContext, CheckinPrompt } from '../src/checkinDraftRules';
@@ -565,6 +567,8 @@ async function main() {
       assert.deepStrictEqual(actionIds(f.cards[0].blocks), [ACTION.approve, ACTION.edit, ACTION.skip, ACTION.never]);
       assert.deepStrictEqual(f.rows.map((x) => [x.action, x.slack_ts]), [['drafted', '170000001.000100']]);
       assert.strictEqual(readCardEmail(f.cards[0].blocks)!.body, goodBody('Melissa'));
+      // The draft as written, kept for comparing with what is sent.
+      assert.deepStrictEqual([f.rows[0].subject, f.rows[0].body], [readCardEmail(f.cards[0].blocks)!.subject, goodBody('Melissa')]);
     }
   });
   await check('run, dry: works out the cards (on any weekday) but posts nothing and records nothing', async () => {
@@ -638,7 +642,7 @@ async function main() {
     const c = click(ACTION.approve);
     await handleLapseNudgeAction(c.action, c.payload, f.deps, 'live', NOON);
     assert.deepStrictEqual(f.created, [{ leadId: 'lead_bollinger', to: 'mwright@srvusd.net', subject: SUBJECT, bodyText: EMAIL.body, status: 'outbox', user: KATIE }]);
-    assert.deepStrictEqual(f.rows, [{ teacher_id: '100', nces_school_id: '063513007356', kind: 'first', action: 'sent', lapse_started_on: '2026-10-28', slack_ts: CARD_TS, actor: 'soren' }]);
+    assert.deepStrictEqual(f.rows, [{ teacher_id: '100', nces_school_id: '063513007356', kind: 'first', action: 'sent', lapse_started_on: '2026-10-28', slack_ts: CARD_TS, actor: 'soren', subject: SUBJECT, body: EMAIL.body, edited: false }]);
     assert.deepStrictEqual(f.emailChecks, [{ leadId: 'lead_bollinger', since: '2026-12-09T16:00:00.000Z' }]);
     assert.ok(allText(lastCard(f).blocks).includes(':white_check_mark: *Sent* by <@U1>'));
     assert.ok(!cardIsOpen(lastCard(f).blocks)); // no buttons left
@@ -755,6 +759,61 @@ async function main() {
     const c2 = click(ACTION.approve, card);
     await handleLapseNudgeAction(c2.action, c2.payload, f.deps, 'live', NOON);
     assert.deepStrictEqual(f.created.map((p) => [p.subject, p.bodyText, p.status]), [['A quick hello', 'Hi Melissa,\n\nShorter.\n\nKatie', 'outbox']]);
+  });
+  await check('learning: a sent row records the email as sent and whether it was edited (from the button value or, on older cards, the "Edited by" note)', async () => {
+    const f = clickFake();
+    const c = click(ACTION.edit);
+    await handleLapseNudgeAction(c.action, c.payload, f.deps, 'live', NOON);
+    await applyLapseNudgeEdit({ type: 'view_submission', user: { id: 'U2', name: 'katie' }, view: { callback_id: f.modals[0].view.callback_id, private_metadata: f.modals[0].view.private_metadata, state: { values: { subject: { value: { value: SUBJECT } }, body: { value: { value: 'Hi Melissa,\n\nEdited.\n\nKatie' } } } } } }, f.deps, 'live');
+    const card = f.messageUpdates[0].blocks;
+    const approveBtn = card.find((b: any) => b.type === 'actions').elements.find((e: any) => e.action_id === ACTION.approve);
+    assert.strictEqual(JSON.parse(approveBtn.value).e, 1); // the edited card's buttons say so
+    await handleLapseNudgeAction({ action_id: ACTION.approve, value: approveBtn.value }, { ...c.payload, actions: [{ action_id: ACTION.approve, value: approveBtn.value }], message: { ts: CARD_TS, blocks: card } } as any, f.deps, 'live', NOON);
+    assert.deepStrictEqual(f.rows.map((r) => [r.action, r.body, r.edited]), [['sent', 'Hi Melissa,\n\nEdited.\n\nKatie', true]]);
+    // A card edited before the flag existed: its buttons lack `e`, the note is enough.
+    const g = clickFake();
+    const old = click(ACTION.approve, card);
+    await handleLapseNudgeAction(old.action, old.payload, g.deps, 'live', NOON);
+    assert.strictEqual(g.rows[0].edited, true);
+    // An edit carries over a failed Approve's rebuilt card too.
+    assert.strictEqual(parseCardData(JSON.stringify({ ...CARD, e: 1 }))!.e, 1);
+    assert.strictEqual(parseCardData(JSON.stringify(CARD))!.e, undefined);
+  });
+  await check('learning: after Skip the card offers optional reasons; one click records reason:<key> once, and the card stays closed to Approve', async () => {
+    const f = clickFake();
+    const s1 = click(ACTION.skip);
+    await handleLapseNudgeAction(s1.action, s1.payload, f.deps, 'live', NOON);
+    const skipped = lastCard(f).blocks;
+    assert.ok(!cardIsOpen(skipped), 'a skipped card is not open even with the reason buttons');
+    const reasonIds = skipped.filter((b: any) => b.type === 'actions').flatMap((b: any) => b.elements.map((e: any) => e.action_id));
+    assert.deepStrictEqual(reasonIds, SKIP_REASONS.map((r) => `${ACTION.reason}_${r.key}`));
+    assert.ok(reasonIds.every((id: string) => isLapseNudgeAction(id)));
+    // A stale Approve from a window still showing the open card is ignored.
+    const stale = click(ACTION.approve, skipped);
+    await handleLapseNudgeAction(stale.action, stale.payload, f.deps, 'live', NOON);
+    assert.deepStrictEqual([f.created.length, f.rows.length], [0, 1]);
+    // Picking a reason.
+    const r1 = click(`${ACTION.reason}_timing`, skipped);
+    await handleLapseNudgeAction(r1.action, r1.payload, f.deps, 'live', NOON);
+    assert.deepStrictEqual(f.rows.map((r) => [r.action, r.note ?? null]), [['skipped', null], ['skipped', 'reason:timing']]);
+    const done = lastCard(f).blocks;
+    assert.ok(allText(done).includes('reason: Bad timing') && !done.some((b: any) => b.type === 'actions'));
+    // A second pick (another window) records nothing.
+    const r2 = click(`${ACTION.reason}_wording`, done);
+    await handleLapseNudgeAction(r2.action, r2.payload, f.deps, 'live', NOON);
+    assert.strictEqual(f.rows.length, 2);
+    // Never nudge asks for no reason; an unknown reason id does nothing.
+    const g = clickFake();
+    const n = click(ACTION.never);
+    await handleLapseNudgeAction(n.action, n.payload, g.deps, 'live', NOON);
+    assert.ok(!lastCard(g).blocks.some((b: any) => b.type === 'actions'));
+    assert.strictEqual(skipReasonFromAction(`${ACTION.reason}_bogus`), null);
+    // The log is down: the reasons stay so the click can be repeated.
+    const h = clickFake({ recordNudge: async () => { throw new Error('503'); } });
+    const r3 = click(`${ACTION.reason}_other`, skipped);
+    await handleLapseNudgeAction(r3.action, r3.payload, h.deps, 'live', NOON);
+    assert.deepStrictEqual([h.cardUpdates.length, h.told.length], [0, 1]);
+    // A reason row changes no decision: still "skipped by a person" for this lapse.
   });
 
   // ---- an edit never re-opens a card someone already dealt with ----
