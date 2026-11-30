@@ -24,6 +24,7 @@
     { "path": "/api/send-remy-followups", "schedule": "45 12-22 * * 1-5" },
     { "path": "/api/sync-close", "schedule": "5,20,35,50 * * * *" },
     { "path": "/api/sync-usage-health", "schedule": "30 12 * * *" },
-    { "path": "/api/send-lapse-nudges", "schedule": "0 16 * * 2-4" }
+    { "path": "/api/send-lapse-nudges", "schedule": "0 16 * * 2-4" },
+    { "path": "/api/send-lapse-nudges", "schedule": "5 8 30 11 *" }
   ]
 }
