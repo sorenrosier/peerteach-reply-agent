@@ -62,7 +62,7 @@ const RUN_BUDGET_MS = 90_000;
 
 export const isLive = () => envOptional('USAGE_HEALTH_MODE') === 'live';
 
-interface UsageQuery { since: string; from: string; to: string }
+export interface UsageQuery { since: string; from: string; to: string }
 
 // Everything that touches the network, so scripts/checkUsageHealth.ts can run the job on fakes.
 export interface UsageHealthDeps {
@@ -76,7 +76,9 @@ export interface UsageHealthDeps {
   postReport(text: string): Promise<void>; // the Monday digest: the health channel
 }
 
-async function fetchUsage(q: UsageQuery): Promise<any> {
+// The health feed: per-teacher sessions this school year and in [from, to]. The check-in job reads it
+// too, to tell when a whole school went quiet.
+export async function fetchUsage(q: UsageQuery): Promise<any> {
   const secret = envOptional('PEERTEACH_USAGE_SECRET');
   if (!secret) throw new Error('PEERTEACH_USAGE_SECRET is not set');
   const res = await axios.get(envOptional('SALES_OPS_HEALTH_URL') || `${salesOpsBase()}/api/public/peerteach/health`, {

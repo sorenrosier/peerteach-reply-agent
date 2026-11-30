@@ -2,7 +2,7 @@ import { CloseEmailRow, CloseUser, closeErrorText, closeLeadUrl, createLeadEmail
 import { fetchMessageBlocks, notifyClickerViaResponseUrl, openModal, postEphemeral, postInfoNote, updateMessage, updateViaResponseUrl } from './slack';
 import { stateTimeZone } from './teacherNudges';
 import { NudgeRecord, nudgeMode, recordNudge, senderEmail, senderLabel, senderName } from './lapseNudges';
-import { ACTION, ACTION_PREFIX, CardData, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, cardBlocks, cardIsOpen, contactedSince, doneBlocks, editModal, outsideSendHours, parseCardData, readCardEmail, readEditModal, stateFromNces } from './lapseNudgeRules';
+import { ACTION, ACTION_PREFIX, CardData, CardExtras, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, cardBlocks, cardIsOpen, contactedSince, doneBlocks, editModal, outsideSendHours, parseCardData, parseSchoolCardData, readCardEmail, readCardExtras, readEditModal, stateFromNces } from './lapseNudgeRules';
 import { SlackActionPayload } from './types';
 
 // What happens when someone clicks a button on a check-in card (src/lapseNudges.ts posts them).
@@ -58,6 +58,15 @@ export async function handleLapseNudgeAction(
   now: Date = new Date(),
 ): Promise<void> {
   const url = payload.response_url;
+  if (action.action_id === ACTION.schoolSkip) {
+    // The whole-school card: informational, its teachers were recorded when it was posted.
+    const sc = parseSchoolCardData(action.value);
+    if (!sc) { await deps.tellClicker(url, ':warning: Could not read this card. Nothing was done.'); return; }
+    if (!cardIsOpen(payload.message?.blocks)) { await deps.tellClicker(url, ':information_source: This card was already dealt with. This click was ignored.'); return; }
+    const by = payload.user?.id ? `<@${payload.user.id}>` : 'a teammate';
+    await deps.updateCard(url, 'Dismissed', [{ type: 'section', text: { type: 'mrkdwn', text: `:next_track_button: *Dismissed* by ${by}\nWhole school went quiet: ${sc.school.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}` } }]);
+    return;
+  }
   const d = parseCardData(action.value);
   if (!d) { await deps.tellClicker(url, ':warning: Could not read this card. Nothing was done.'); return; }
   if (!cardIsOpen(payload.message?.blocks)) {
@@ -108,7 +117,7 @@ export async function handleLapseNudgeAction(
       if (sending.has(key)) { await deps.tellClicker(url, ':information_source: This check-in is already being sent. This click was ignored.'); return; }
       sending.add(key);
       try {
-        await approve(d, email, { url, ts, who, mode }, deps, row, tryRecord);
+        await approve(d, email, { url, ts, who, mode, extras: readCardExtras(payload.message?.blocks) }, deps, row, tryRecord);
       } finally {
         sending.delete(key);
       }
@@ -123,7 +132,7 @@ export async function handleLapseNudgeAction(
 async function approve(
   d: CardData,
   email: NudgeEmail,
-  c: { url: string; ts: string; who: string; mode: NudgeMode },
+  c: { url: string; ts: string; who: string; mode: NudgeMode; extras: CardExtras },
   deps: NudgeActionDeps,
   row: (act: NudgeAction, note?: string) => NudgeRecord,
   tryRecord: (r: NudgeRecord) => Promise<boolean>,
@@ -153,7 +162,7 @@ async function approve(
     const msg = closeErrorText(err);
     console.error(`[lapseNudges] Close email failed for teacher ${d.t}:`, msg);
     await tryRecord(row('failed', msg.slice(0, 300)));
-    await deps.updateCard(c.url, 'Close could not create the email', cardBlocks(d, email, { mode: c.mode, sender: senderLabel(), leadUrl: closeLeadUrl(d.lead), note: `:warning: Close could not create the email when ${c.who} approved it, so ${draft ? 'no draft was saved' : 'nothing was sent'}: \`${msg.slice(0, 300)}\`. You can click again.` }));
+    await deps.updateCard(c.url, 'Close could not create the email', cardBlocks(d, email, { mode: c.mode, sender: senderLabel(), leadUrl: closeLeadUrl(d.lead), ...c.extras, note: `:warning: Close could not create the email when ${c.who} approved it, so ${draft ? 'no draft was saved' : 'nothing was sent'}: \`${msg.slice(0, 300)}\`. You can click again.` }));
     return;
   }
   // A Close draft is recorded as "sent" too: from here on it is in the sender's hands.
@@ -194,5 +203,5 @@ export async function applyLapseNudgeEdit(payload: any, deps: NudgeActionDeps = 
     return;
   }
   const who = payload?.user?.id ? `<@${payload.user.id}>` : 'a teammate';
-  await deps.updateMessage(edit.channel, edit.ts, `Check-in for ${edit.d.name} at ${edit.d.school} (edited)`, cardBlocks(edit.d, edit.email, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(edit.d.lead), note: `:pencil2: Edited by ${who}` }));
+  await deps.updateMessage(edit.channel, edit.ts, `Check-in for ${edit.d.name} at ${edit.d.school} (edited)`, cardBlocks(edit.d, edit.email, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(edit.d.lead), ...readCardExtras(current), note: `:pencil2: Edited by ${who}` }));
 }

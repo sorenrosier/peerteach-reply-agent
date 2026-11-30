@@ -21,6 +21,10 @@ export const RECENT_CONTACT_DAYS = 14;
 export const SCHOOL_CARDS_PER_WEEK = 2;
 export const SENT_PER_SEMESTER = 2;
 export const SUBJECT = 'Checking in on PeerTeach';
+// Written on new `previewed` rows. Only a preview row with this note holds a teacher back, so a
+// change to how drafts are made can be previewed once more (v1: the fixed templates; v2: drafts
+// from Close context, 2026-11-29).
+export const PREVIEW_VERSION = 'v2';
 
 export type NudgeKind = 'first' | 'second';
 export type NudgeAction = 'previewed' | 'drafted' | 'sent' | 'skipped' | 'held_out' | 'opted_out' | 'failed';
@@ -72,7 +76,7 @@ export function semesterStart(today: string): string {
 
 // ---- the feed ----
 
-export interface NudgeRow { kind: NudgeKind; action: NudgeAction; lapse: string; createdAt: string; day: string }
+export interface NudgeRow { kind: NudgeKind; action: NudgeAction; lapse: string; createdAt: string; day: string; note: string }
 export interface NudgeClass { name: string; sessions: number }
 
 // One teacher from the nudge-candidates feed, tidied. Every field of the feed may be missing.
@@ -112,7 +116,7 @@ export function parseTeacher(raw: unknown): NudgeTeacher | null {
     if (!n || typeof n !== 'object' || !KINDS.includes(String(n.kind)) || !ACTIONS.includes(String(n.action))) continue;
     const createdAt = isDate(n.created_at) && Number.isFinite(Date.parse(String(n.created_at))) ? String(n.created_at) : '';
     if (!createdAt) continue;
-    nudges.push({ kind: n.kind as NudgeKind, action: n.action as NudgeAction, lapse: day(n.lapse_started_on), createdAt, day: createdAt.slice(0, 10) });
+    nudges.push({ kind: n.kind as NudgeKind, action: n.action as NudgeAction, lapse: day(n.lapse_started_on), createdAt, day: createdAt.slice(0, 10), note: typeof n.note === 'string' ? n.note.trim() : '' });
   }
   nudges.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const classes: NudgeClass[] = [];
@@ -198,8 +202,8 @@ export function verdict(t: NudgeTeacher, ctx: RuleContext): Verdict {
   if (firstSent && firstSent.day > addDays(ctx.today, -quietDays(ctx.today, SECOND_AFTER_DAYS))) return { skip: 'second check-in not due yet' };
   if (has(kind, 'skipped')) return { skip: 'skipped by a person' };
   // A preview is not a card anyone can send from, so it only holds a teacher back while the job
-  // is still in preview mode.
-  if (ctx.mode === 'preview' && has(kind, 'previewed')) return { skip: 'already previewed' };
+  // is still in preview mode, and only when it was made the current way (PREVIEW_VERSION).
+  if (ctx.mode === 'preview' && lapse.some((n) => n.kind === kind && n.action === 'previewed' && n.note === PREVIEW_VERSION)) return { skip: 'already previewed' };
   const drafted = lapse.filter((n) => n.kind === kind && n.action === 'drafted').pop();
   if (drafted && daysBetween(drafted.day, ctx.today) < WAITING_CARD_DAYS) return { skip: 'card already waiting' };
   return firstSent ? { kind, firstSentAt: firstSent.createdAt } : { kind };
@@ -288,21 +292,34 @@ export function whenPhrase(firstSessionDate: string, today: string): string {
 
 export const lastDatePhrase = (d: string) => `${MONTHS[Number(d.slice(5, 7)) - 1]} ${Number(d.slice(8, 10))}`;
 
-export interface NudgeEmail { subject: string; body: string }
-export interface EmailSettings { senderName: string; calendarUrl: string }
+// "early September" (1st-10th), "mid September" (11th-20th), "late September" (21st on): never a
+// day number in an email.
+export function quietSincePhrase(lastSessionDate: string): string {
+  const m = Number(lastSessionDate.slice(5, 7));
+  const d = Number(lastSessionDate.slice(8, 10));
+  if (!m || !d) return 'a while';
+  return `${d <= 10 ? 'early' : d <= 20 ? 'mid' : 'late'} ${MONTHS[m - 1]}`;
+}
 
+export interface NudgeEmail { subject: string; body: string }
+export interface EmailSettings { senderName: string }
+
+// The templates: used when the AI draft fails its checks or can't be made
+// (src/checkinDraftRules.ts). The first is Soren's own example (2026-11-29) with the teacher's
+// class (when its name has no number) and quiet-since phrase filled in.
 export function buildEmail(kind: NudgeKind, t: NudgeTeacher, today: string, s: EmailSettings): NudgeEmail {
   const hi = `Hi ${noDashes(t.firstName) || 'there'},`;
   const sender = noDashes(s.senderName) || 'Katie';
   if (kind === 'second') {
-    return { subject: SUBJECT, body: `${hi}\n\nJust floating this back up in case it got buried. If PeerTeach isn't a fit for your class right now, no worries at all: just reply and I won't nudge again. If you'd like to get going again, I can help you set up the next session in a few minutes.\n\n${sender}` };
+    return { subject: SUBJECT, body: `${hi}\n\nJust floating this back up in case it got buried. If PeerTeach isn't a fit for your class right now, no worries at all: just reply and I won't nudge again. And if it's finding the time, I'm still happy to share a couple hacks for quicker sessions. Would 20 min this week work?\n\n${sender}` };
   }
-  // One class: its own count. Several, or none listed: the year's count.
-  const n = t.classes.length === 1 ? t.classes[0].sessions : t.sessionsYear;
-  const call = s.calendarUrl ? ` or hop on a quick call: ${s.calendarUrl}` : '';
+  // A class name with a number in it ("Period 3") would put a digit in the email: the AI drafts
+  // may not have one either.
+  const named = classPhrase(t.classes);
+  const classes = /\d/.test(named) ? 'your class' : named;
   return {
     subject: SUBJECT,
-    body: `${hi}\n\nI noticed ${classPhrase(t.classes)} ran ${n} PeerTeach ${n === 1 ? 'session' : 'sessions'} ${whenPhrase(t.firstSessionDate, today)}, and it's been quiet since ${lastDatePhrase(t.lastSessionDate)}. Totally understand if the calendar got away from you!\n\nIs there anything that got in the way? If it's finding the time, I'm happy to help you pick a slot that fits your week${call}.\n\n${sender}`,
+    body: `${hi}\n\nI noticed ${classes} ${classes === 'your classes' ? 'were' : 'was'} on a roll with PeerTeach ${whenPhrase(t.firstSessionDate, today)}, and it's been quiet since ${quietSincePhrase(t.lastSessionDate)}. Totally understand if your schedule got packed with other things!\n\nIs there anything that got in the way? If it's finding the time, I'd love to show you a couple hacks for running quicker PeerTeach sessions and still getting all of the learning benefits. Would you like to meet for 20 min this week to brainstorm?\n\n${sender}`,
   };
 }
 
@@ -313,11 +330,14 @@ export function buildEmail(kind: NudgeKind, t: NudgeTeacher, today: string, s: E
 // there when someone clicks Approve, so what is sent is exactly what the card shows.
 
 export const ACTION_PREFIX = 'lapse_nudge_';
-export const ACTION = { approve: 'lapse_nudge_approve', edit: 'lapse_nudge_edit', skip: 'lapse_nudge_skip', never: 'lapse_nudge_never' } as const;
+export const ACTION = { approve: 'lapse_nudge_approve', edit: 'lapse_nudge_edit', skip: 'lapse_nudge_skip', never: 'lapse_nudge_never', schoolSkip: 'lapse_nudge_school_skip' } as const;
 export const EDIT_MODAL = 'lapse_nudge_edit_modal';
 const SUBJECT_BLOCK = 'lapse_nudge_subject';
 const BODY_BLOCK = 'lapse_nudge_body';
 const ACTIONS_BLOCK = 'lapse_nudge_actions';
+const CONTEXT_BLOCK = 'lapse_nudge_context';
+const DRAFT_NOTE_BLOCK = 'lapse_nudge_draft_note';
+const CONTEXT_TITLE = '*What Close says*';
 export const MAX_BODY = 2900; // a Slack section holds 3,000 characters
 
 // Who a card is about. Short keys: this is the button value.
@@ -364,7 +384,15 @@ export interface CardOptions {
   sender: string; // e.g. "Katie (katie@peerteach.org)"
   leadUrl: string;
   note?: string; // a line under the email, e.g. who edited it or what went wrong
+  contextLines?: string[]; // "What Close says", above the email
+  draftNote?: string; // e.g. that this is a template draft
 }
+
+// What the card says besides the email, read back so a card rebuilt after an edit or a failed
+// Approve keeps it.
+export interface CardExtras { contextLines: string[]; draftNote?: string }
+
+const contextBlock = (lines: string[]) => ({ type: 'section', block_id: CONTEXT_BLOCK, text: { type: 'mrkdwn', text: `${CONTEXT_TITLE}\n${lines.slice(0, 3).map((l) => `• ${esc(l.slice(0, 300))}`).join('\n')}` } });
 
 export function cardBlocks(d: CardData, email: NudgeEmail, o: CardOptions): any[] {
   const value = JSON.stringify(d);
@@ -373,7 +401,9 @@ export function cardBlocks(d: CardData, email: NudgeEmail, o: CardOptions): any[
   return [
     { type: 'header', text: { type: 'plain_text', text: d.k === 'second' ? 'Second check-in' : 'Check-in for a teacher who stopped', emoji: true } },
     { type: 'section', text: { type: 'mrkdwn', text: `*Why:* ${esc(d.school)}: ${d.n} session${d.n === 1 ? '' : 's'} this year, last session ${d.l}, ${d.days} days ago. <${o.leadUrl}|Open the school in Close>` } },
+    ...(o.contextLines?.length ? [contextBlock(o.contextLines)] : []),
     { type: 'section', text: { type: 'mrkdwn', text: `*To:* ${esc(d.name)} (${esc(d.to)})\n*From:* ${esc(o.sender)}, through Close` } },
+    ...(o.draftNote ? [{ type: 'context', block_id: DRAFT_NOTE_BLOCK, elements: [{ type: 'mrkdwn', text: `:information_source: ${esc(o.draftNote.slice(0, 300))}` }] }] : []),
     { type: 'context', elements: [{ type: 'mrkdwn', text: '*Subject*' }] },
     { type: 'section', block_id: SUBJECT_BLOCK, text: { type: 'plain_text', text: email.subject, emoji: false } },
     { type: 'context', elements: [{ type: 'mrkdwn', text: '*Message*' }] },
@@ -406,6 +436,17 @@ export function readCardEmail(blocks: unknown): NudgeEmail | null {
   return subject && body ? { subject, body } : null;
 }
 
+export function readCardExtras(blocks: unknown): CardExtras {
+  const list = Array.isArray(blocks) ? blocks : [];
+  const ctx = list.find((x: any) => x?.block_id === CONTEXT_BLOCK);
+  const contextLines = typeof ctx?.text?.text === 'string'
+    ? String(ctx.text.text).split('\n').filter((l: string) => l.startsWith('• ')).map((l: string) => unesc(l.slice(2)))
+    : [];
+  const note = list.find((x: any) => x?.block_id === DRAFT_NOTE_BLOCK)?.elements?.[0]?.text;
+  const draftNote = typeof note === 'string' ? unesc(note.replace(/^:information_source: /, '')) : undefined;
+  return { contextLines, ...(draftNote ? { draftNote } : {}) };
+}
+
 // Whether the card still has its buttons. A card someone already acted on has none, which is how
 // a second click (from a Slack window still showing the old card) is told apart.
 export function cardIsOpen(blocks: unknown): boolean {
@@ -419,6 +460,34 @@ export function doneBlocks(headline: string, d: CardData, email?: NudgeEmail): a
     { type: 'section', text: { type: 'mrkdwn', text: `${headline}\n${whoLine(d)}, last session ${d.l}` } },
     ...(email ? [{ type: 'section', text: { type: 'plain_text', text: `${email.subject}\n\n${email.body}`.slice(0, 3000), emoji: false } }] : []),
   ];
+}
+
+// ---- the card for a whole school that went quiet ----
+//
+// Informational: no email, no Approve. Its only button dismisses it (the teachers were already
+// recorded as skipped when it was posted).
+
+export interface SchoolCardData { school: string; lead: string }
+
+export function schoolCardBlocks(c: { school: string; leadId: string; leadUrl: string; teachers: string[]; lastSession: string; contextLines: string[] }): any[] {
+  const value = JSON.stringify({ school: c.school.slice(0, 80), lead: c.leadId } as SchoolCardData);
+  const names = c.teachers.slice(0, 20).map(esc).join(', ') + (c.teachers.length > 20 ? ` and ${c.teachers.length - 20} more` : '');
+  return [
+    { type: 'header', text: { type: 'plain_text', text: `Whole school went quiet: ${c.school}`.slice(0, 150), emoji: true } },
+    { type: 'section', text: { type: 'mrkdwn', text: `*Lapsed teachers:* ${names}\nNo teacher at ${esc(c.school)} has run a session since ${c.lastSession || 'the lapse began'}. <${c.leadUrl}|Open the school in Close>` } },
+    ...(c.contextLines.length ? [contextBlock(c.contextLines)] : []),
+    { type: 'section', text: { type: 'mrkdwn', text: "*Suggested next step:* talk to the school's champion (whoever brought PeerTeach in) about how it is going and whether they plan to continue, rather than emailing each teacher. No teacher check-ins are drafted for this school during this lapse." } },
+    { type: 'actions', block_id: ACTIONS_BLOCK, elements: [button(':x: Skip', ACTION.schoolSkip, value)] },
+  ];
+}
+
+export function parseSchoolCardData(value: unknown): SchoolCardData | null {
+  try {
+    const d = JSON.parse(String(value));
+    return d && typeof d === 'object' && text(d.lead) ? { school: text(d.school) || '(no school name)', lead: String(d.lead) } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function editModal(d: CardData, email: NudgeEmail, where: { channel: string; ts: string }): any {
@@ -455,12 +524,19 @@ export function readEditModal(view: any): { channel: string; ts: string; d: Card
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-// Null when the run made no cards and held nobody out: a quiet run says nothing.
-export function summaryLine(r: { mode: NudgeMode; cards: number; heldOut: number; waiting: number; senderName?: string }): string | null {
-  if (!r.cards && !r.heldOut) return null;
+// Null when the run made no cards, held nobody out and turned nobody down: a quiet run says
+// nothing. `notDrafted`: one line per teacher or school not drafted, with the reason.
+export const MAX_SUMMARY_LINES = 30;
+export function summaryLine(r: { mode: NudgeMode; cards: number; heldOut: number; waiting: number; senderName?: string; notDrafted?: string[] }): string | null {
+  const lines = r.notDrafted ?? [];
+  if (!r.cards && !r.heldOut && !lines.length) return null;
   const parts: string[] = [];
   if (r.cards) parts.push(r.mode === 'preview' ? `${plural(r.cards, 'check-in preview', 'check-in previews')} posted (sending is switched off)` : `${plural(r.cards, 'check-in draft', 'check-in drafts')} posted${r.mode === 'draft' ? ` (approving saves a draft for ${r.senderName || 'Katie'} in Close)` : ''}`);
   if (r.heldOut) parts.push(`${r.heldOut} held out for the comparison group`);
   if (r.waiting) parts.push(`${r.waiting} waiting: recent contact or weekly school limit`);
-  return `:wave: ${parts.join(', ')}`;
+  const head = `:wave: ${parts.length ? parts.join(', ') : 'No check-in cards this run'}`;
+  if (!lines.length) return head;
+  const shown = lines.slice(0, MAX_SUMMARY_LINES);
+  const more = lines.length > shown.length ? [`…and ${lines.length - shown.length} more (see the function logs)`] : [];
+  return [head, ...shown.map((l) => `• ${l}`), ...more].join('\n');
 }

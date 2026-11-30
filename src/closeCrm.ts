@@ -188,6 +188,67 @@ export async function listLeadEmailsSince(leadId: string, sinceIso: string): Pro
   throw new Error(`listLeadEmailsSince: more than ${out.length} emails on ${leadId}`);
 }
 
+// ---- context for drafting check-ins (src/checkinDraftRules.ts) ----
+// These return what fits in a few pages rather than throw: they feed a draft a person reads, not
+// a rule. Close lists activities newest first, so a cut-off loses the oldest.
+
+// Every opportunity (any status) on these leads, newest change first.
+export interface CloseOpportunityRow { leadId: string; statusLabel: string; statusType: string; note: string; dateUpdated: string }
+export async function listLeadOpportunities(leadIds: string[]): Promise<CloseOpportunityRow[]> {
+  const out: CloseOpportunityRow[] = [];
+  for (const leadId of [...new Set(leadIds.filter(Boolean))]) {
+    let seen = 0;
+    for (let page = 0; page < 5; page++) {
+      const res = await close().get('opportunity/', { params: { lead_id: leadId, _fields: 'lead_id,status_label,status_type,note,date_updated', _limit: 100, _skip: seen } });
+      const rows: any[] = res.data.data ?? [];
+      seen += rows.length;
+      for (const o of rows) out.push({ leadId: String(o.lead_id ?? leadId), statusLabel: String(o.status_label ?? ''), statusType: String(o.status_type ?? ''), note: String(o.note ?? ''), dateUpdated: String(o.date_updated ?? '') });
+      if (!res.data.has_more || !rows.length) break;
+    }
+  }
+  return out.sort((a, b) => b.dateUpdated.localeCompare(a.dateUpdated));
+}
+
+// Notes on a lead created after `sinceIso`, newest first (up to 300).
+export interface CloseNoteRow { leadId: string; date: string; text: string }
+export async function listLeadNotesSince(leadId: string, sinceIso: string): Promise<CloseNoteRow[]> {
+  const out: CloseNoteRow[] = [];
+  for (let page = 0; page < 3; page++) {
+    const res = await close().get('activity/note/', { params: { lead_id: leadId, date_created__gt: sinceIso, _fields: 'lead_id,note,date_created', _limit: 100, _skip: out.length } });
+    const rows: any[] = res.data.data ?? [];
+    for (const n of rows) out.push({ leadId, date: String(n.date_created ?? ''), text: String(n.note ?? '') });
+    if (!res.data.has_more || !rows.length) break;
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+const stripHtml = (s: string) => s.replace(/<br\s*\/?>|<\/p>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+
+// Emails (with subject and the start of the text) and meetings on a lead after `sinceIso`, newest
+// first (up to 200 emails and 100 meetings). NOT yet checked against real Close for meetings: the
+// field names follow the public API docs (title, starts_at, note / user_note_html).
+export interface CloseActivityRow { leadId: string; kind: 'email' | 'meeting'; date: string; subject: string; direction: string; from: string; to: string[]; text: string }
+export async function listLeadActivitiesSince(leadId: string, sinceIso: string): Promise<CloseActivityRow[]> {
+  const out: CloseActivityRow[] = [];
+  let seen = 0;
+  for (let page = 0; page < 2; page++) {
+    const res = await close().get('activity/email/', { params: { lead_id: leadId, date_created__gt: sinceIso, _fields: 'direction,to,cc,sender,envelope,date_created,subject,body_text', _limit: 100, _skip: seen } });
+    const rows: any[] = res.data.data ?? [];
+    seen += rows.length;
+    for (const e of rows) {
+      out.push({ leadId, kind: 'email', date: String(e.date_created ?? ''), subject: String(e.subject ?? ''), direction: e.direction === 'incoming' ? 'incoming' : 'outgoing',
+        from: addressesIn(e.sender)[0] ?? addressesIn(e.envelope?.from)[0] ?? '', to: [...addressesIn(e.to), ...addressesIn(e.cc)], text: String(e.body_text ?? '').slice(0, 2000) });
+    }
+    if (!res.data.has_more || !rows.length) break;
+  }
+  const res = await close().get('activity/meeting/', { params: { lead_id: leadId, date_created__gt: sinceIso, _limit: 100 } });
+  for (const m of (res.data.data ?? []) as any[]) {
+    const note = String(m.note ?? '') || stripHtml(String(m.user_note_html ?? ''));
+    out.push({ leadId, kind: 'meeting', date: String(m.starts_at ?? m.date_created ?? ''), subject: String(m.title ?? ''), direction: '', from: '', to: addressesIn(m.attendees), text: note.slice(0, 2000) });
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+
 // The Close user with this email (the user list is read once per invocation), or null.
 export interface CloseUser { id: string; email: string; name: string }
 let userCache: CloseUser[] | null = null;

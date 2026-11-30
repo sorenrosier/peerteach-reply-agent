@@ -1,0 +1,25 @@
+{
+  "today": "2026-11-30",
+  "kind": "first",
+  "senderName": "Katie",
+  "teacher": {
+    "teacher_id": "demo-1", "first_name": "Alejandra", "last_name": "Example", "email": "alejandra@example.org",
+    "nces_school_id": "063513007356", "school_name": "Example Middle School",
+    "sessions_year": 9, "first_session_date": "2026-08-25", "last_session_date": "2026-09-08",
+    "classes": [{ "class_name": "Period 2", "sessions": 5 }, { "class_name": "Period 4", "sessions": 4 }]
+  },
+  "context": {
+    "opportunities": [
+      { "lead": "district", "statusLabel": "2026-27 district license", "statusType": "active", "note": "Signed in June for 4 middle schools.", "dateUpdated": "2026-06-20T17:00:00Z" }
+    ],
+    "notes": [
+      { "lead": "school", "date": "2026-09-30T18:00:00Z", "text": "Check-in with the champion (AP). Teachers like it; they run PeerTeach on Wednesday flex days. Testing window in October may slow things down." }
+    ],
+    "activities": [
+      { "lead": "school", "kind": "email", "date": "2026-10-15T15:00:00Z", "subject": "PeerTeach at Example MS", "direction": "outgoing", "from": "katie@peerteach.org", "to": ["champion@example.org"], "text": "Hi! Just checking how the first weeks went..." }
+    ],
+    "teacherEmailed": false,
+    "othersActive": 1,
+    "colleagues": ["Jordan Sample"]
+  }
+}
