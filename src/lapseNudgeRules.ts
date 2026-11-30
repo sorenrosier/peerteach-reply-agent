@@ -10,7 +10,7 @@
 // - Every email is a card in Slack that a person approves. Nothing sends on its own.
 // - The nudge log in the Sales Ops app is the only memory: one row per thing that happened.
 
-import { addDays, holidayWeeksTouching, inHolidayWeek, isDate, isExcludedTeacher, isSummerPause, normNces, weekStart } from './usageHealthRules';
+import { addDays, holidayWeeksTouching, inHolidayWeek, isDate, isExcludedTeacher, isSummerPause, normNces, pacificDate, weekStart } from './usageHealthRules';
 
 export const LAPSE_DAYS = 21;
 export const MIN_SESSIONS = 3;
@@ -82,6 +82,9 @@ export function semesterStart(today: string): string {
 
 // ---- the feed ----
 
+// `day` is the Pacific date the row was written, the same calendar as the job's `today`: a card
+// posted on a Sunday evening in Pacific time is already Monday in UTC and must not count toward
+// the next week's school limit.
 export interface NudgeRow { kind: NudgeKind; action: NudgeAction; lapse: string; createdAt: string; day: string; note: string }
 export interface NudgeClass { name: string; sessions: number }
 
@@ -122,7 +125,7 @@ export function parseTeacher(raw: unknown): NudgeTeacher | null {
     if (!n || typeof n !== 'object' || !KINDS.includes(String(n.kind)) || !ACTIONS.includes(String(n.action))) continue;
     const createdAt = isDate(n.created_at) && Number.isFinite(Date.parse(String(n.created_at))) ? String(n.created_at) : '';
     if (!createdAt) continue;
-    nudges.push({ kind: n.kind as NudgeKind, action: n.action as NudgeAction, lapse: day(n.lapse_started_on), createdAt, day: createdAt.slice(0, 10), note: typeof n.note === 'string' ? n.note.trim() : '' });
+    nudges.push({ kind: n.kind as NudgeKind, action: n.action as NudgeAction, lapse: day(n.lapse_started_on), createdAt, day: pacificDate(new Date(createdAt)), note: typeof n.note === 'string' ? n.note.trim() : '' });
   }
   nudges.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const classes: NudgeClass[] = [];

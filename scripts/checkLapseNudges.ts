@@ -276,6 +276,17 @@ async function main() {
     assert.deepStrictEqual([...schoolCardsThisWeek([a, b, c], TODAY, 'live')], [['63513007356', 1]]);
     assert.deepStrictEqual([...schoolCardsThisWeek([a, b, c], TODAY, 'draft')], [['63513007356', 1]]);
   });
+  await check('school limit: a card posted Sunday evening Pacific (Monday in UTC) is last week', () => {
+    // 2026-12-07 01:18Z is Sunday Dec 6, 5:18pm in Pacific time; TODAY is in the week of Dec 7.
+    const sunday = teacher({ teacher_id: 's', nudges: [nudge('first', 'drafted', '2026-12-07T01:18:00Z')] });
+    assert.strictEqual(sunday.nudges[0].day, '2026-12-06');
+    assert.strictEqual(schoolCardsThisWeek([sunday], TODAY, 'live').size, 0);
+    // The Sales Ops log writes timestamps as "2026-12-07 01:18:19.551+00".
+    const pg = teacher({ teacher_id: 'p', nudges: [nudge('first', 'drafted', '2026-12-07 01:18:19.551+00')] });
+    assert.strictEqual(pg.nudges[0].day, '2026-12-06');
+    const monday = teacher({ teacher_id: 'm', nudges: [nudge('first', 'drafted', '2026-12-07T16:00:00Z')] });
+    assert.deepStrictEqual([...schoolCardsThisWeek([monday], TODAY, 'live')], [['63513007356', 1]]);
+  });
   await check('run: at most 2 cards per school per week, longest lapsed first, the rest wait', async () => {
     process.env.LAPSE_NUDGE_MODE = 'live';
     const f = fake([
