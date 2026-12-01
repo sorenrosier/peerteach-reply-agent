@@ -56,6 +56,10 @@ const OPTIONAL_VARS = [
   'NUDGE_HOLDOUT_UNTIL',
   'PEERTEACH_ADMIN_TOKEN',
   'PEERTEACH_API_URL',
+  // Pre-call briefs for Katie (src/precallBriefs.ts): previews in the main channel, nothing
+  // written to Close, unless PRECALL_BRIEF_MODE=live. Live briefs go to PRECALL_BRIEF_SLACK_CHANNEL.
+  'PRECALL_BRIEF_MODE',
+  'PRECALL_BRIEF_SLACK_CHANNEL',
 ] as const;
 
 // Soren's own calendar is booked directly via Google Calendar (no separate Calendly

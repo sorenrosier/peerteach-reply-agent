@@ -94,7 +94,7 @@ export function buildFollowUpText(kind: FollowUpKind, firstName: string, senderF
 }
 
 // Connected demo calls since `sinceMs`, newest first, a page (50) at a time.
-async function recentCalls(sinceMs: number): Promise<CallSummary[]> {
+export async function recentCalls(sinceMs: number): Promise<CallSummary[]> {
   const token = envOptional('PEERTEACH_ADMIN_TOKEN');
   if (!token) throw new Error('PEERTEACH_ADMIN_TOKEN is not set');
   const base = (envOptional('PEERTEACH_API_URL') || PEERTEACH_API_URL_DEFAULT).replace(/\/$/, '');

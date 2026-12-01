@@ -280,3 +280,22 @@ export async function createLeadEmail(p: { leadId: string; to: string; subject: 
 export function closeLeadUrl(leadId: string): string {
   return `https://app.close.com/lead/${leadId}/`;
 }
+
+// ---- for the pre-call briefs (src/precallBriefs.ts) ----
+
+// A lead's opportunities with what's needed to update one's note.
+export interface BriefOpportunity { id: string; statusType: string; note: string; contactId: string; dateUpdated: string }
+export async function listOpportunitiesForBrief(leadId: string): Promise<BriefOpportunity[]> {
+  const res = await close().get('opportunity/', { params: { lead_id: leadId, _fields: 'id,status_type,note,contact_id,date_updated', _limit: 100 } });
+  return ((res.data.data ?? []) as any[]).map((o) => ({
+    id: String(o.id), statusType: String(o.status_type ?? ''), note: String(o.note ?? ''), contactId: String(o.contact_id ?? ''), dateUpdated: String(o.date_updated ?? ''),
+  }));
+}
+
+export async function updateOpportunityNote(opportunityId: string, note: string): Promise<void> {
+  await close().put(`opportunity/${opportunityId}/`, { note });
+}
+
+export async function createLeadNote(leadId: string, note: string): Promise<void> {
+  await close().post('activity/note/', { lead_id: leadId, note });
+}
