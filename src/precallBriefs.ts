@@ -20,7 +20,7 @@ import {
 // Claude writes a summary of everything we know: the Remy demo (what they want PeerTeach for,
 // grades, challenge, questions), what they've said about their principal and what we've seen
 // confirmed, the email thread, and the booking itself. It goes:
-//   1. to Katie in Slack (PRECALL_BRIEF_SLACK_CHANNEL, her DM with the bot), and
+//   1. to Katie in Slack (PRECALL_BRIEF_SLACK_CHANNEL, by default her member ID, so her DM with the bot), and
 //   2. to the top of the school's active Close opportunity note, or, when the school has no
 //      active opportunity, as a Note on the Close lead.
 // Until PRECALL_BRIEF_MODE=live, briefs are previews posted in the main channel and nothing is
@@ -40,7 +40,8 @@ const MAX_BRIEFS_PER_RUN = 3; // each takes a model call; the rest go at the nex
 const CALL_LOOKBACK_DAYS = 60;
 const MODEL = 'claude-opus-5-5';
 const SKIP_TITLE = /check-?in|refresher|debrief/i;
-const DEFAULT_KATIE_DM = 'D075KJU4D60';
+// Katie's member ID: posting to it lands in her DM with the bot (D075KJU4D60 is a DM the bot isn't in).
+const DEFAULT_KATIE_DM = 'U075AFNBW3Y';
 
 function isLive(): boolean {
   return envOptional('PRECALL_BRIEF_MODE') === 'live';
