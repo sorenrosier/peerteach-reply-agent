@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { waitUntil } from '@vercel/functions';
 import crypto from 'crypto';
 import { env, envOptional, validateEnv, SOREN_EMAIL } from '../src/env';
-import { replyToEmail, claimCardSend } from '../src/instantly';
+import { replyToEmail, claimCardSend, stopFollowUpsIfSomeoneElseReplied } from '../src/instantly';
 import { bookMeeting } from '../src/calendly';
 import { bookSorenMeeting } from '../src/sorenBooking';
 import { deleteHoldsForLead, updateEventReminderStatus } from '../src/googleCalendar';
@@ -306,6 +306,11 @@ export async function processAction(
             'sent',
             parsed.calendar_host === 'soren' ? SOREN_EMAIL : undefined,
           );
+        }
+        // Replying to someone other than the lead (a forward, a colleague): make sure Instantly's
+        // follow-up subsequence isn't still chasing the lead. Never throws.
+        if (parsed.to && parsed.lead_email && parsed.campaign_id) {
+          await stopFollowUpsIfSomeoneElseReplied(parsed.campaign_id, parsed.lead_email, parsed.to);
         }
         const userTag = payload.user?.id ? `<@${payload.user.id}>` : 'a teammate';
         await updateViaResponseUrl(
