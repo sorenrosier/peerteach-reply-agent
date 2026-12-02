@@ -3,7 +3,7 @@
   "buildCommand": "",
   "outputDirectory": ".",
   "functions": {
-    "api/webhook.ts": { "maxDuration": 60 },
+    "api/webhook.ts": { "maxDuration": 120 },
     "api/slack-action.ts": { "maxDuration": 60 },
     "api/cleanup-holds.ts": { "maxDuration": 60 },
     "api/send-reminders.ts": { "maxDuration": 60 },
