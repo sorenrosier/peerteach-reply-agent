@@ -8,6 +8,7 @@ import { releaseDisplacedHolds, restoreDisplacedHolds, notifyDisplacedLeads } fr
 import { routeTeacherReply, isTeacherPersona } from './teacherAgent';
 import { flagBookingsForRecheck } from './calendlySync';
 import { renderLinks } from './linkFormat';
+import { addForwardDemoLink } from './forwardDemo';
 import {
   postAgentDraft,
   postAutoSentNotification,
@@ -199,6 +200,9 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
     } catch {}
     return;
   }
+
+  // A forwarded contact who may be a teacher gets a demo link of their own in the draft.
+  result = await addForwardDemoLink(result, payload, thread);
 
   console.log(`[router] agent action=${result.action} booked=${result.booked ?? false}`);
 
