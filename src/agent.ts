@@ -42,6 +42,9 @@ export interface AgentResult {
   // Everyone else on the thread (colleagues looped in via to/cc) who should be cc'd if
   // this draft is sent. Computed in code from thread data, not left to the model.
   ccEmails?: string[];
+  // The real To of the reply: the sender of the email being answered (Instantly addresses it
+  // there), which isn't always the lead. For display; see replyRecipients.
+  replyTo?: string;
   returnDate?: string;
   reason?: string;
 }
@@ -900,6 +903,31 @@ export function computeGuestEmails(thread: ThreadEmail[], payload: InstantlyWebh
   return guests;
 }
 
+// Who a reply actually goes to. Instantly's reply endpoint always addresses the reply to
+// whoever SENT the email being answered (the latest inbound), not to the lead, so when a
+// principal or colleague writes last, they are the To. Everyone else on that email, plus the
+// lead whenever the lead isn't the To, goes on cc. (Andrea Whitwell, 12/2: her principal
+// replied, and the old cc list, built for Calendly guests, dropped her as "the lead" and
+// re-added him, so the reply went To and Cc the principal with Andrea on neither.)
+// Kept separate from computeGuestEmails, which is right for Calendly: the lead is the invitee.
+export function replyRecipients(thread: ThreadEmail[], payload: InstantlyWebhookPayload): { to: string; cc: string[] } {
+  const norm = (e?: string) => (e || '').toLowerCase().trim();
+  const lead = norm(payload.lead_email);
+  const ours = norm(payload.email_account);
+  const latestInbound = [...thread].reverse().find((e) => !e.isOutbound);
+  const to = norm(latestInbound?.from) || lead;
+  const candidates = latestInbound ? [latestInbound.from, ...(latestInbound.to ?? []), ...(latestInbound.cc ?? []), lead] : [lead];
+  const seen = new Set<string>([to, ours]);
+  const cc: string[] = [];
+  for (const raw of candidates) {
+    const email = norm(raw);
+    if (!email.includes('@') || seen.has(email)) continue;
+    seen.add(email);
+    cc.push(email);
+  }
+  return { to, cc };
+}
+
 export interface AgentMocks {
   getAvailableTimes?: typeof getAvailableTimes;
   bookMeeting?: typeof bookMeeting;
@@ -1451,6 +1479,8 @@ export async function runAgent(
   // Everyone else on the thread (CC'd colleagues, additional recipients) is added as a
   // Calendly guest automatically when a booking happens. Computed in code, not by the model.
   const guestEmails = computeGuestEmails(thread, payload);
+  // Who the email itself goes to (differs from the Calendly guests: see replyRecipients).
+  const recipients = replyRecipients(thread, payload);
   if (guestEmails.length) {
     console.log(`[agent] will add guests on booking: ${guestEmails.join(', ')}`);
   }
@@ -1525,7 +1555,7 @@ export async function runAgent(
           reason: `Agent output didn't look like a real reply (missing the standard "Hi [name]," opening) — likely leaked internal reasoning instead of drafting one. Raw output: "${cleaned.slice(0, 400)}"`,
           booked: !!pendingBooking,
           pendingBooking,
-          ccEmails: guestEmails,
+          ccEmails: recipients.cc, replyTo: recipients.to,
         };
       }
 
@@ -1544,7 +1574,7 @@ export async function runAgent(
           draft: cleaned,
           booked: !!pendingBooking,
           pendingBooking,
-          ccEmails: guestEmails,
+          ccEmails: recipients.cc, replyTo: recipients.to,
         };
       }
 
@@ -1553,7 +1583,7 @@ export async function runAgent(
         draft: cleaned,
         booked: !!pendingBooking,
         pendingBooking,
-        ccEmails: guestEmails,
+        ccEmails: recipients.cc, replyTo: recipients.to,
       };
     }
 
@@ -1572,7 +1602,7 @@ export async function runAgent(
           // already confirmed a booking before escalating for an unrelated reason, a human
           // clicking Send on the escalated card needs this to actually create the Calendly
           // booking, not just send a reply that claims one exists.
-          return { ...result.specialAction, ccEmails: guestEmails, pendingBooking };
+          return { ...result.specialAction, ccEmails: recipients.cc, replyTo: recipients.to, pendingBooking };
         }
 
         if (block.name === 'book_meeting' && result.data?.success) {

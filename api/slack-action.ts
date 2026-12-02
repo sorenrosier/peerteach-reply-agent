@@ -316,7 +316,7 @@ export async function processAction(
               type: 'section',
               text: {
                 type: 'mrkdwn',
-                text: `:white_check_mark: *Reply sent* at ${now} by ${userTag}\n\n*To:* ${parsed.lead_email}${parsed.cc && parsed.cc.length ? `\n*Cc:* ${parsed.cc.join(', ')}` : ''}\n\n>>> ${parsed.body_text.slice(0, 1500)}`,
+                text: `:white_check_mark: *Reply sent* at ${now} by ${userTag}\n\n*To:* ${parsed.to || parsed.lead_email}${parsed.cc && parsed.cc.length ? `\n*Cc:* ${parsed.cc.join(', ')}` : ''}\n\n>>> ${parsed.body_text.slice(0, 1500)}`,
               },
             },
           ],

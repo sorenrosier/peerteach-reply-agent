@@ -1,4 +1,4 @@
-import { runAgent, AgentResult, computeGuestEmails, getBookingHost, BookingHost } from './agent';
+import { runAgent, AgentResult, computeGuestEmails, replyRecipients, getBookingHost, BookingHost } from './agent';
 import { replyToEmail, fetchEmailThread, checkAndMarkEmailProcessed, findRecentHumanReply, getReleasedSlots } from './instantly';
 import { bookMeeting } from './calendly';
 import { bookSorenMeeting } from './sorenBooking';
@@ -99,7 +99,7 @@ async function autoSendDraft(payload: InstantlyWebhookPayload, result: AgentResu
       cc: result.ccEmails,
       stamp: { campaignId: payload.campaign_id, leadEmail: payload.lead_email },
     });
-    console.log('[router] autoSendDraft: reply sent to', payload.lead_email, result.ccEmails?.length ? `cc: ${result.ccEmails.join(', ')}` : '');
+    console.log('[router] autoSendDraft: reply sent to', result.replyTo || payload.lead_email, result.ccEmails?.length ? `cc: ${result.ccEmails.join(', ')}` : '');
   } catch (err) {
     await postErrorNotification(payload, err, 'autoSendDraft: replyToEmail failed');
     return;
@@ -231,7 +231,9 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
         action: 'escalate',
         reason,
         draft: result.draft,
-        ccEmails: loopedIn,
+        // The email's own recipients, not the Calendly guest list (which drops the lead).
+        ccEmails: replyRecipients(thread, payload).cc,
+        replyTo: replyRecipients(thread, payload).to,
         // Preserve the prepared booking so a human clicking Send on the escalated card
         // still actually books the meeting, rather than sending a confirmation for
         // nothing — dropping this here was a real bug found in a later audit.
@@ -256,6 +258,7 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
         reason: 'Soren is not accepting new bookings this week (SOREN_BOOKING_ENABLED is off) and this lead had no existing hold on his calendar — this inbox routes to his calendar, not Katie\'s, so it needs manual scheduling until he turns it back on.',
         draft: result.draft,
         ccEmails: result.ccEmails,
+        replyTo: result.replyTo,
         pendingBooking: result.pendingBooking,
       };
       result = forced;
@@ -288,6 +291,7 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
           result.draft,
           result.ccEmails,
           result.pendingBooking,
+          result.replyTo,
         );
         return;
 
@@ -318,6 +322,7 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
               result.draft,
               result.ccEmails,
               result.pendingBooking,
+              result.replyTo,
             );
             return;
           }
@@ -341,6 +346,7 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
               result.draft,
               result.ccEmails,
               result.pendingBooking,
+              result.replyTo,
             );
             return;
           }
