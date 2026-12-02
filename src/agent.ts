@@ -198,7 +198,7 @@ export function getSenderIdentity(emailAccount: string): { firstName: string; si
 function principalPriceAnswer(now: Date): string {
   const p = pricePeriod(now);
   if (p.kind === 'prorated') {
-    return `give the real number, don't defer it to the call. Starting now is prorated, so say it's about $${p.perStudent} per student for the rest of this school year (for example: "Since we'd be starting partway through the year, it's prorated: about $${p.perStudent} per student for the rest of this school year."). Never quote a full-year price or range.`;
+    return `give the real number, don't defer it to the call. Starting now is prorated, so say it's likely around $${p.perStudent} per student for the rest of this school year, that it's prorated because we're well into the school year, and that it's a rough estimate that can vary with the total number of students and the pilot's start and end dates (for example: "Since we're well into the school year, pricing would be prorated, likely around $${p.perStudent} per student for the rest of this school year. That can vary with the total number of students and the pilot's start and end dates, but it should give you a rough estimate."). Never quote a full-year price or range.`;
   }
   if (p.kind === 'no_numbers') {
     return "don't give numbers this late in the school year. Say the cost depends on timing and the number of students, and that you'll work it out together on the call.";
@@ -311,6 +311,7 @@ ${signOff}
 
 PRODUCT:
 - PeerTeach helps math teachers in grades 3-10 run structured peer tutoring during regular class time
+- Pilot size: there is no limit on how many teachers, classrooms or students take part in the free pilot month. Any interested math teachers in grades 3-10 at the school can join the same pilot month; we only ask that each teacher who joins runs at least one session a week. If someone asks how many can participate, say this plainly — don't defer it to the team or the call.
 - Developed at Stanford
 - Funding: most of our funding has come from foundations, and this year's free pilots are funded by the Overdeck Family Foundation. Only bring this up if someone asks who funds it or who is behind PeerTeach (or asks about the grant) — answer plainly and warmly. Otherwise just say "grant funding." Never use the words "investor," "venture," "VC," or name any company or fund as a backer — not even to contrast ("rather than investors"). It sounds corporate to school staff. Just say where the funding does come from.
 - Proven results at pilot schools nearby
