@@ -60,7 +60,9 @@ SETUP, SUPPORT, DATA
 - Case studies and peer-reviewed research are on peerteach.org.
 
 THE FREE PILOT
-- A free one-month pilot, funded by a grant, offered this fall. If they want to start after the fall, our team confirms the details.
+- A free one-month pilot, funded by a grant, offered this fall and this winter. Starting in December, January or February is fine. If they want to start in the spring or later, our team confirms the details.
+- The free month includes all teacher training and support throughout the pilot.
+- Who can join: there's no limit on how many teachers, classrooms or students take part. Any interested math teachers at the school in grades 3 through 10 can join the same pilot month. We only ask that each teacher who joins runs at least one session a week, so there's plenty of data for the school's leaders to review at the end.
 - Before it starts, the teacher needs approval from their principal or another school leader (and their district's, if the district requires approval for new tools). The demo gives them a ready-made approval email to send their principal.
 - At the end of the month, a school leader reviews the students' learning data with us. That's the main thing we ask of the school.
 - After the pilot, if the school wants to continue, there's a per-student cost for the rest of the school year.
@@ -108,7 +110,9 @@ export function pricePeriod(now: Date): PricePeriod {
 export function priceToQuote(now: Date): string {
   const p = pricePeriod(now);
   if (p.kind === 'prorated') {
-    return `Starting now means a prorated price: about $${p.perStudent} per student for the rest of this school year. Say it that way ("about $${p.perStudent} per student for the rest of the year"); never quote a full-year price.`;
+    // Wording follows Katie's own reply to a teacher (2026-12-01): say it's prorated and why,
+    // and that the number is an estimate.
+    return `Starting now means a prorated price, likely around $${p.perStudent} per student for the rest of this school year. Say that it's prorated because we're well into the school year, and that it's a rough estimate that can vary with the total number of students and the pilot's start and end dates. For example: "Since we're well into the school year, pricing would be prorated, likely around $${p.perStudent} per student for the rest of this school year. That can vary with the total number of students and the pilot's start and end dates, but it should give you a rough estimate." Never quote a full-year price.`;
   }
   if (p.kind === 'no_numbers') {
     return "Give no price numbers this late in the school year. Say the cost depends on timing and the number of students, and that we'll work it out together when we talk (Katie's Calendly).";
