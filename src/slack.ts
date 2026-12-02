@@ -224,12 +224,21 @@ export async function postForHumanApproval(
   );
 }
 
+// "Goes to" line for an approval or sent card: the real To (Instantly replies to the sender of
+// the email being answered, which can be a principal, not the lead) and the cc list.
+function recipientsLine(payload: InstantlyWebhookPayload, ccEmails?: string[], replyTo?: string, verb = 'Will send'): string {
+  const to = replyTo || payload.lead_email;
+  const notLead = to.toLowerCase() !== (payload.lead_email || '').toLowerCase();
+  return `:link: *${verb} to:* ${to}${notLead ? ' _(not the lead: they wrote last)_' : ''}${ccEmails && ccEmails.length ? `  ·  *cc:* ${ccEmails.join(', ')}` : ''}`;
+}
+
 export async function postEscalateNotification(
   payload: InstantlyWebhookPayload,
   classification: ClassificationResult,
   suggestedReply?: string,
   ccEmails?: string[],
   pendingBooking?: AgentResult['pendingBooking'],
+  replyTo?: string,
 ): Promise<void> {
   const blocks: any[] = [
     {
@@ -257,6 +266,7 @@ export async function postEscalateNotification(
       lead_email: payload.lead_email,
       campaign_id: payload.campaign_id,
       ...(ccEmails && ccEmails.length ? { cc: ccEmails } : {}),
+      ...(replyTo ? { to: replyTo } : {}),
       ...(pendingBooking ? { booking: pendingBooking } : {}),
     };
     const valueStr = JSON.stringify(buttonValue);
@@ -291,10 +301,10 @@ export async function postEscalateNotification(
       });
     }
 
-    if (ccEmails && ccEmails.length) {
+    if ((ccEmails && ccEmails.length) || (replyTo && replyTo.toLowerCase() !== payload.lead_email.toLowerCase())) {
       blocks.push({
         type: 'context',
-        elements: [{ type: 'mrkdwn', text: `:link: *Will cc on Send:* ${ccEmails.join(', ')}` }],
+        elements: [{ type: 'mrkdwn', text: recipientsLine(payload, ccEmails, replyTo, 'On Send, goes') }],
       });
     }
 
@@ -454,6 +464,7 @@ export async function postAgentDraft(
     lead_email: payload.lead_email,
     campaign_id: payload.campaign_id,
     ...(result.ccEmails && result.ccEmails.length ? { cc: result.ccEmails } : {}),
+    ...(result.replyTo ? { to: result.replyTo } : {}),
     ...(result.pendingBooking ? { booking: result.pendingBooking } : {}),
   };
   const valueStr = JSON.stringify(buttonValue);
@@ -485,6 +496,10 @@ export async function postAgentDraft(
       type: 'section',
       text: { type: 'mrkdwn', text: `*Draft reply (from ${payload.email_account}):*\n${quoteBlock(renderLinks(draft).slackMrkdwn, 2500)}` },
     },
+    ...((result.ccEmails && result.ccEmails.length) || (result.replyTo && result.replyTo.toLowerCase() !== payload.lead_email.toLowerCase()) ? [{
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: recipientsLine(payload, result.ccEmails, result.replyTo, 'On Send, goes') }],
+    }] : []),
     ...(result.booked && result.pendingBooking ? [{
       type: 'context',
       elements: [{ type: 'mrkdwn', text: `:calendar: *Will book on Send (${hostLabel(result.pendingBooking.host)}):* ${formatBookingTime(result.pendingBooking.startTime, result.pendingBooking.timezone)}${result.pendingBooking.guests.length ? `  ·  guests: ${result.pendingBooking.guests.join(', ')}` : ''}` }],
@@ -548,9 +563,9 @@ export async function postAutoSentNotification(
       type: 'section',
       text: { type: 'mrkdwn', text: `*Sent (from ${payload.email_account}):*\n${quoteBlock(renderLinks(draft).slackMrkdwn, 2500)}` },
     },
-    ...(result.ccEmails && result.ccEmails.length ? [{
+    ...((result.ccEmails && result.ccEmails.length) || (result.replyTo && result.replyTo.toLowerCase() !== payload.lead_email.toLowerCase()) ? [{
       type: 'context',
-      elements: [{ type: 'mrkdwn', text: `:link: *Cc:* ${result.ccEmails.join(', ')}` }],
+      elements: [{ type: 'mrkdwn', text: recipientsLine(payload, result.ccEmails, result.replyTo, 'Sent') }],
     }] : []),
     ...(result.booked && result.pendingBooking ? [{
       type: 'context',

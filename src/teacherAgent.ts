@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { env, isTeacherAutoSendEnabled, TEACHER_CALENDLY_URL } from './env';
-import { ThreadEmail, computeGuestEmails, findLeakedMetaText, getSenderIdentity, getSchoolYearContext } from './agent';
+import { ThreadEmail, replyRecipients, findLeakedMetaText, getSenderIdentity, getSchoolYearContext } from './agent';
 import { fetchEmailThread, replyToEmail, findRecentHumanReply, getAccountFirstName } from './instantly';
 import { getOrCreateDemoLink, DemoLinkError } from './demoLinks';
 import { renderLinks } from './linkFormat';
@@ -60,6 +60,7 @@ export interface TeacherResult {
   category?: TeacherCategory;
   reason?: string;
   ccEmails?: string[];
+  replyTo?: string;
   demoLink?: string;
 }
 
@@ -370,7 +371,7 @@ export async function draftTeacherReply(
   deps: DraftDeps,
 ): Promise<TeacherResult> {
   const client = new Anthropic({ apiKey: env('ANTHROPIC_API_KEY') });
-  const ccEmails = computeGuestEmails(thread, payload);
+  const { to: replyTo, cc: ccEmails } = replyRecipients(thread, payload);
   const messages: Anthropic.MessageParam[] = [{ role: 'user', content: buildContext(payload, thread, senderFirst) }];
 
   let result: TeacherResult | null = null;
@@ -445,6 +446,7 @@ export async function draftTeacherReply(
   }
   if (!result) result = { action: 'escalate', category: 'output_check', reason: 'Agent loop exceeded max iterations.' };
   result.ccEmails = ccEmails;
+  result.replyTo = replyTo;
 
   if (result.draft) {
     const problem = checkDraft(result.draft, senderFirst);
@@ -513,7 +515,7 @@ export async function routeTeacherReply(payload: InstantlyWebhookPayload): Promi
     });
     console.log(`[teacherAgent] action=${result.action} category=${result.category ?? '-'} link=${result.demoLink ? 'yes' : 'no'}`);
 
-    const asAgentResult: AgentResult = { action: 'draft', draft: result.draft, ccEmails: result.ccEmails };
+    const asAgentResult: AgentResult = { action: 'draft', draft: result.draft, ccEmails: result.ccEmails, replyTo: result.replyTo };
     switch (result.action) {
       case 'ooo':
         return;
@@ -536,6 +538,8 @@ export async function routeTeacherReply(payload: InstantlyWebhookPayload): Promi
           { classification: 'ESCALATE', confidence: 0, reasoning: `Teacher reply [${result.category}]: ${result.reason}`, extractedInfo: {} },
           result.draft,
           result.ccEmails,
+          undefined,
+          result.replyTo,
         );
         return;
       case 'draft': {
@@ -550,6 +554,8 @@ export async function routeTeacherReply(payload: InstantlyWebhookPayload): Promi
             { classification: 'ESCALATE', confidence: 0, reasoning: `Teacher reply: a teammate wrote to this lead ${human.minutesAgo} min ago ("${human.preview}"). Holding the draft for review.`, extractedInfo: {} },
             result.draft,
             result.ccEmails,
+            undefined,
+            result.replyTo,
           );
           return;
         }
