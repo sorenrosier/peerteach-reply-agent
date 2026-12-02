@@ -1,5 +1,5 @@
 import { runAgent, AgentResult, computeGuestEmails, replyRecipients, getBookingHost, BookingHost } from './agent';
-import { replyToEmail, fetchEmailThread, checkAndMarkEmailProcessed, findRecentHumanReply, getReleasedSlots } from './instantly';
+import { replyToEmail, fetchEmailThread, stopFollowUpsIfSomeoneElseReplied, checkAndMarkEmailProcessed, findRecentHumanReply, getReleasedSlots } from './instantly';
 import { bookMeeting } from './calendly';
 import { bookSorenMeeting } from './sorenBooking';
 import { deleteHoldsForLead, hasExistingHold, getHoldsForLead } from './googleCalendar';
@@ -201,6 +201,11 @@ export async function routeReply(payload: InstantlyWebhookPayload): Promise<void
   }
 
   console.log(`[router] agent action=${result.action} booked=${result.booked ?? false}`);
+
+  // Someone else wrote (a forward, a colleague): stop Instantly's follow-ups to the lead.
+  // Done after the agent run on purpose: Instantly enrolls the lead 15-35s after the reply
+  // arrives, so checking any earlier can find nothing to remove. Checked again on Slack Send.
+  await stopFollowUpsIfSomeoneElseReplied(payload.campaign_id, payload.lead_email, replyRecipients(thread, payload).to);
 
   // Deterministic safety net: until CC/loop-in handling is fully validated in production,
   // force human review for ANY reply where someone besides us and the primary lead is on

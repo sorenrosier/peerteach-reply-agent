@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { env, isTeacherAutoSendEnabled, TEACHER_CALENDLY_URL } from './env';
 import { ThreadEmail, replyRecipients, findLeakedMetaText, getSenderIdentity, getSchoolYearContext } from './agent';
-import { fetchEmailThread, replyToEmail, findRecentHumanReply, getAccountFirstName } from './instantly';
+import { fetchEmailThread, replyToEmail, stopFollowUpsIfSomeoneElseReplied, findRecentHumanReply, getAccountFirstName } from './instantly';
 import { getOrCreateDemoLink, DemoLinkError } from './demoLinks';
 import { renderLinks } from './linkFormat';
 import {
@@ -515,6 +515,9 @@ export async function routeTeacherReply(payload: InstantlyWebhookPayload): Promi
     });
     console.log(`[teacherAgent] action=${result.action} category=${result.category ?? '-'} link=${result.demoLink ? 'yes' : 'no'}`);
 
+    // Someone else wrote (a forward, a colleague): stop Instantly's follow-ups to the lead.
+    // After the model run on purpose: Instantly enrolls the lead 15-35s after the reply.
+    await stopFollowUpsIfSomeoneElseReplied(payload.campaign_id, payload.lead_email, replyRecipients(thread, payload).to);
     const asAgentResult: AgentResult = { action: 'draft', draft: result.draft, ccEmails: result.ccEmails, replyTo: result.replyTo };
     switch (result.action) {
       case 'ooo':

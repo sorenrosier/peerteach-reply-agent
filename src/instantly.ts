@@ -555,6 +555,28 @@ export async function removeLeadFromSubsequence(leadId: string): Promise<void> {
   });
 }
 
+// When someone other than the lead wrote the reply (a principal forwarded us to a teacher, a
+// colleague took over), Instantly still files it under the lead and marks the LEAD
+// "Interested", which starts the campaign's follow-up subsequence. That subsequence then
+// chases the lead, who has stepped out and never replies, so it never stops (Bloomsbury,
+// Nov 13 and 20: "check back and see when you might be free" to the superintendent after
+// she'd handed us to Kim, whom Katie was already scheduling). The conversation is with
+// someone else now, and the agent follows up with them itself, so pull the lead out.
+// Only the lead record in this campaign. Never throws: a failure just leaves things as
+// they were before this existed.
+export async function stopFollowUpsIfSomeoneElseReplied(campaignId: string, leadEmail: string, latestSender: string): Promise<void> {
+  const sender = (latestSender || '').toLowerCase().trim();
+  if (!sender || sender === leadEmail.toLowerCase().trim()) return;
+  try {
+    const lead = await findLeadByEmailAnyCampaign(leadEmail);
+    if (!lead || lead.campaignId !== campaignId || !lead.subsequenceId) return;
+    await removeLeadFromSubsequence(lead.id);
+    console.log(`[instantly] ${sender} replied on ${leadEmail}'s thread: removed ${leadEmail} from follow-up subsequence ${lead.subsequenceId}`);
+  } catch (err) {
+    console.warn('[instantly] stopFollowUpsIfSomeoneElseReplied failed:', err instanceof Error ? err.message : String(err));
+  }
+}
+
 // A lead's custom variables (they come back merged into `payload` — see
 // checkAndMarkEmailProcessed). Empty object if the lead isn't found.
 export async function getLeadVariables(campaign_id: string, lead_email: string): Promise<Record<string, string>> {
