@@ -2,7 +2,8 @@ import axios from 'axios';
 import Anthropic from '@anthropic-ai/sdk';
 import { env, envOptional, PEERTEACH_API_URL_DEFAULT } from './env';
 import { getAccessToken } from './googleCalendar';
-import { fetchEmailThread, findLeadByEmailAnyCampaign, LeadLookup } from './instantly';
+import { fetchEmailThread, LeadLookup } from './instantly';
+import { bookerGuest, bookerNameFromTitle, findLeadForGuest, isCalendlyBooking, isLaunchCall } from './bookings';
 import { isTeacherPersona } from './teacherAgent';
 import { CallSummary, recentCalls } from './remyFollowups';
 import { postInfoNote } from './slack';
@@ -16,7 +17,9 @@ import {
 } from './closeCrm';
 
 // Pre-call briefs for Katie (Soren, 2026-11-30). On the morning of a meeting on Katie's calendar
-// with a teacher (an Instantly lead with the teacher persona, or anyone who did a Remy demo),
+// with a teacher (an Instantly lead with the teacher persona, or anyone who did a Remy demo, or
+// whoever booked the launch call through Calendly, lead or not; matched by name when they booked
+// from an address we don't have, 2026-12-09),
 // Claude writes a summary of everything we know: the Remy demo (what they want PeerTeach for,
 // grades, challenge, questions), what they've said about their principal and what we've seen
 // confirmed, the email thread, and the booking itself. It goes:
@@ -135,10 +138,12 @@ interface Sources {
   calls: Array<{ summary: CallSummary; detail: any | null }>;
   thread: Array<{ body: string; timestamp: string; isOutbound: boolean }>;
   closeLeadName: string | null;
+  // The Close opportunity note (the Close sync's research: role, school, things to confirm).
+  closeNote: string;
 }
 
 function buildPrompt(s: Sources): { system: string; user: string } {
-  const system = `You write a pre-call brief for Katie, PeerTeach's head of school partnerships, about a teacher she meets today. PeerTeach is peer tutoring for math classes. Teachers find us through cold email, often try a self-serve demo with Remy (our AI guide, voice call), then book onboarding ("launch call") with Katie. A pilot is free for a month; the teacher's principal is expected to be in the loop.
+  const system = `You write a pre-call brief for Katie, PeerTeach's head of school partnerships, about a teacher she meets today (sometimes a coach or district leader books instead; if so, say what their role is). PeerTeach is peer tutoring for math classes. Teachers find us through cold email, often try a self-serve demo with Remy (our AI guide, voice call), then book onboarding ("launch call") with Katie. A pilot is free for a month; the teacher's principal is expected to be in the loop.
 
 Use ONLY the sources given. Never guess or fill gaps; if something isn't in the sources, say "not mentioned" or leave the line out. Quote short phrases from the teacher when they help. Dates as "Nov 19". No em dashes.
 
@@ -164,6 +169,7 @@ Output only the brief, starting with the first label.`;
     u += `INSTANTLY LEAD: none found\n\n`;
   }
   if (s.closeLeadName) u += `CLOSE: school lead "${s.closeLeadName}"\n\n`;
+  if (s.closeNote) u += `CLOSE OPPORTUNITY NOTE (our research before the call; anything under "To confirm" is unverified, say so if you use it):\n${s.closeNote.slice(0, 2500)}\n\n`;
   if (!s.calls.length) u += `REMY DEMO: no demo call found for this email\n\n`;
   for (const c of s.calls) {
     const d = c.detail;
@@ -219,6 +225,16 @@ export function noteWithBrief(existing: string, header: string, brief: string): 
   const end = rest.indexOf(BRIEF_END);
   if (start === 0 && end > start) rest = rest.slice(end + BRIEF_END.length).replace(/^\s+/, '');
   return `${header}\n${brief}\n${BRIEF_END}${rest ? `\n\n${rest}` : ''}`;
+}
+
+// The active opportunity's note (their contact's first), without an earlier brief block.
+async function currentOpportunityNote(leadId: string, contactId: string): Promise<string> {
+  const opps = (await listOpportunitiesForBrief(leadId)).filter((o) => o.statusType === 'active');
+  opps.sort((a, b) => Number(b.contactId === contactId) - Number(a.contactId === contactId) || b.dateUpdated.localeCompare(a.dateUpdated));
+  let note = opps[0]?.note || '';
+  const end = note.indexOf(BRIEF_END);
+  if (note.startsWith(BRIEF_START) && end > 0) note = note.slice(end + BRIEF_END.length).trim();
+  return note;
 }
 
 async function saveToClose(email: string, header: string, brief: string): Promise<string> {
@@ -286,15 +302,26 @@ export async function runPrecallBriefs(opts: { onlyEmail?: string; nowMs?: numbe
       let teacherEmail = '';
       let lead: LeadLookup | null = null;
       let theirCalls: CallSummary[] = [];
+      const bookerName = bookerNameFromTitle(event.summary);
+      const booker = bookerGuest({ bookerName, guests: event.attendees.map((email) => ({ email })) })?.email;
+      let bookerLead: LeadLookup | null = null;
       for (const email of manual ? [manual] : event.attendees) {
-        const l = await findLeadByEmailAnyCampaign(email);
-        const c = (await allCalls()).filter((x) => (x.visitorEmail || '').toLowerCase().trim() === email);
+        const l = (await findLeadForGuest(email, email === booker ? bookerName : undefined))?.lead ?? null;
+        if (email === booker) bookerLead = l;
+        const mine = new Set([email, l?.email].filter(Boolean));
+        const c = (await allCalls()).filter((x) => mine.has((x.visitorEmail || '').toLowerCase().trim()));
         if ((l && isTeacherPersona(l.payload as any)) || c.length) {
           teacherEmail = email;
           lead = l;
           theirCalls = c.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
           break;
         }
+      }
+      // A launch call booked through Calendly is a teacher's onboarding even when we have no
+      // record of them (Samantha Bahna, 2026-12-09): brief whoever booked it.
+      if (!teacherEmail && !manual && booker && isCalendlyBooking(event.description) && isLaunchCall(event.summary, event.description)) {
+        teacherEmail = booker;
+        lead = bookerLead;
       }
       if (!teacherEmail) {
         result.notTeachers++;
@@ -304,9 +331,10 @@ export async function runPrecallBriefs(opts: { onlyEmail?: string; nowMs?: numbe
 
       const recent = theirCalls.slice(-2);
       const details = await Promise.all(recent.map((c) => callDetail(c.id).catch(() => null)));
-      const thread = lead ? await fetchEmailThread(lead.campaignId, teacherEmail) : [];
+      const thread = lead ? await fetchEmailThread(lead.campaignId, lead.email || teacherEmail) : [];
       thread.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
       const closeLead = await findLeadByContactEmail(teacherEmail).catch(() => null);
+      const closeNote = closeLead ? await currentOpportunityNote(closeLead.lead.id, closeLead.contactId).catch(() => '') : '';
 
       const brief = await writeBrief({
         event,
@@ -315,9 +343,10 @@ export async function runPrecallBriefs(opts: { onlyEmail?: string; nowMs?: numbe
         calls: recent.map((summary, i) => ({ summary, detail: details[i] })),
         thread,
         closeLeadName: closeLead?.lead.name ?? null,
+        closeNote,
       });
 
-      const name = [lead?.firstName, lead?.lastName].filter(Boolean).join(' ') || teacherEmail;
+      const name = [lead?.firstName, lead?.lastName].filter(Boolean).join(' ') || (teacherEmail === booker ? bookerName : '') || teacherEmail;
       const school = String(lead?.payload?.current_school || lead?.payload?.school || lead?.payload?.companyName || closeLead?.lead.name || '').trim();
       const title = `*${name}*${school ? ` · ${school}` : ''} · ${easternTime(event.startMs)} · _${event.summary}_`;
       const header = `${BRIEF_START}: ${event.summary}, ${easternTime(event.startMs)} (written by the reply agent) ===`;

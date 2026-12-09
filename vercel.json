@@ -11,7 +11,7 @@
     "api/send-followups.ts": { "maxDuration": 120 },
     "api/send-teacher-nudges.ts": { "maxDuration": 60 },
     "api/send-remy-followups.ts": { "maxDuration": 120 },
-    "api/sync-close.ts": { "maxDuration": 120 },
+    "api/sync-close.ts": { "maxDuration": 300 },
     "api/send-precall-briefs.ts": { "maxDuration": 180 },
     "api/sync-usage-health.ts": { "maxDuration": 120 },
     "api/send-lapse-nudges.ts": { "maxDuration": 120 }
