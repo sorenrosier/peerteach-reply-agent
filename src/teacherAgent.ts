@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { env, isTeacherAutoSendEnabled, TEACHER_CALENDLY_URL } from './env';
+import { CALENDLY_SCHEDULING_URL, env, isTeacherAutoSendEnabled, TEACHER_CALENDLY_URL } from './env';
+import { classifyWriter, WriterRole } from './writerRole';
 import { ThreadEmail, replyRecipients, findLeakedMetaText, getSenderIdentity, getSchoolYearContext } from './agent';
 import { fetchEmailThread, replyToEmail, stopFollowUpsIfSomeoneElseReplied, findRecentHumanReply, getAccountFirstName } from './instantly';
 import { getOrCreateDemoLink, DemoLinkError } from './demoLinks';
@@ -271,7 +272,7 @@ export function canAutoSend(payload: InstantlyWebhookPayload, thread: ThreadEmai
   return !linkAlreadySent(thread);
 }
 
-function buildContext(payload: InstantlyWebhookPayload, thread: ThreadEmail[], senderFirst: string): string {
+function buildContext(payload: InstantlyWebhookPayload, thread: ThreadEmail[], senderFirst: string, forward: ForwardInfo | null = null): string {
   const now = new Date();
   // With the time and zone, and a note that thread timestamps are UTC: a reply sent at 9pm
   // Pacific carries the next day's UTC date, and with only a date the model read those as
@@ -288,7 +289,9 @@ function buildContext(payload: InstantlyWebhookPayload, thread: ThreadEmail[], s
   ctx += `NOW: ${today} (timestamps in the thread below are UTC)\nSCHOOL YEAR: ${getSchoolYearContext(now)}\n`;
   ctx += `TEACHER: ${name}${first ? ` (first name: ${first})` : ''}, ${payload.Role || 'teacher'} at ${leadSchool(payload) || 'unknown school'}${leadState(payload) ? `, ${leadState(payload)}` : ''}\n`;
   ctx += `PRICE TO QUOTE (only if they ask about cost): ${priceToQuote(now)}\n`;
-  ctx += `DEMO LINK ALREADY SENT IN THIS THREAD: ${linkSent ? 'yes' : 'no'}\n\n`;
+  ctx += `DEMO LINK ALREADY SENT IN THIS THREAD: ${linkSent ? 'yes' : 'no'}${linkSent && forward?.kind === 'teacher' ? ` (that one was for ${first || 'the teacher above'}; the person writing now hasn't had their own)` : ''}\n`;
+  if (forward) ctx += forwardContext(forward, first || 'the teacher above');
+  ctx += `\n`;
   ctx += `--- EMAIL THREAD (oldest first) ---\n\n`;
   if (thread.length) {
     const own = (payload.email_account || '').toLowerCase();
@@ -308,8 +311,101 @@ function buildContext(payload: InstantlyWebhookPayload, thread: ThreadEmail[], s
   return ctx;
 }
 
+// Forwards (Soren, 2026-12-09). When someone other than the teacher writes on the thread:
+// - a fellow teacher who's interested gets a demo link made for THEM, not Katie's Calendly;
+// - a school leader (principal, administrator, supervisor) who's interested gets Katie's
+//   30-minute Calendly, not the demo link. Samantha Bahna, a supervisor Denise Cafiero
+//   forwarded us to, was offered the 40-minute teacher launch call instead (12/8).
+// A leader who joins after the teacher already has their demo link (the principal approving,
+// as with Andrea Whitwell's principal) is the normal approval flow and is left as it was.
+export interface ForwardInfo {
+  writer: string;
+  name: string;
+  kind: 'teacher' | 'leader' | 'leader_after_demo' | 'unknown';
+}
+
+export async function forwardInfo(
+  payload: InstantlyWebhookPayload,
+  thread: ThreadEmail[],
+  classify: (p: InstantlyWebhookPayload, t: ThreadEmail[], writer: string) => Promise<WriterRole> = classifyWriter,
+): Promise<ForwardInfo | null> {
+  const lead = (payload.lead_email || '').toLowerCase().trim();
+  const writer = replyRecipients(thread, payload).to;
+  if (!writer || writer === lead) return null;
+  let who: WriterRole;
+  try {
+    who = await classify(payload, thread, writer);
+  } catch (err) {
+    console.warn('[teacherAgent] writer classify failed:', err instanceof Error ? err.message : String(err));
+    who = { kind: 'unknown', name: '' };
+  }
+  console.log(`[teacherAgent] ${writer} wrote on ${lead}'s thread: ${who.kind}${who.name ? ` (${who.name})` : ''}`);
+  if (who.kind === 'same_person') return null;
+  const leadHasDemo = !!String(payload['demo_link'] || '').trim() || linkAlreadySent(thread);
+  const kind = who.kind === 'teacher' ? 'teacher' : who.kind === 'not_teacher' ? (leadHasDemo ? 'leader_after_demo' : 'leader') : 'unknown';
+  return { writer, name: who.name, kind };
+}
+
+function forwardContext(f: ForwardInfo, leadFirst: string): string {
+  const who = f.name ? `${f.name} <${f.writer}>` : f.writer;
+  const head = `\nWHO WROTE THE LATEST REPLY: ${who}, not ${leadFirst}. Reply to them and greet them by their own name.\n`;
+  if (f.kind === 'teacher') {
+    return head + `They're a fellow teacher ${leadFirst} passed our email to. ${DEMO_LINK_PLACEHOLDER} is a demo link made for them. If they're interested, give them the demo link (the standard reply, addressed to them). Do NOT include Katie's Calendly.\n`;
+  }
+  if (f.kind === 'leader') {
+    return head + `They're a school leader (not a classroom teacher) ${leadFirst} passed our email to. If they're interested, don't send the demo link: offer a 30-minute call with Katie to talk it through, at ${CALENDLY_SCHEDULING_URL}. Do NOT include ${DEMO_LINK_PLACEHOLDER} or ${TEACHER_CALENDLY_URL}.\n`;
+  }
+  if (f.kind === 'leader_after_demo') {
+    return head + `They're a school leader ${leadFirst} brought in after getting the demo (usually their principal). Help them and ${leadFirst} with the next step as usual.\n`;
+  }
+  return head + `We can't tell their role. If you include ${DEMO_LINK_PLACEHOLDER}, it's a link made for them.\n`;
+}
+
+// Makes the links in a forward reply follow the rule, whatever the model wrote. Returns the
+// draft and a note for the Slack card when something was changed or still looks off.
+export function applyForwardLinkRule(draft: string, f: ForwardInfo | null, emailAccountFirst: string): { draft: string; note?: string } {
+  if (!f || (f.kind !== 'teacher' && f.kind !== 'leader')) return { draft };
+  const lines = draft.split('\n');
+  const teacherCal = (l: string) => l.includes(TEACHER_CALENDLY_URL);
+  if (f.kind === 'teacher') {
+    if (draft.includes(DEMO_LINK_PLACEHOLDER)) {
+      if (!lines.some(teacherCal)) return { draft };
+      return { draft: lines.filter((l) => !teacherCal(l)).join('\n').replace(/\n{3,}/g, '\n\n'), note: "Took Katie's Calendly out: a forwarded teacher gets the demo link." };
+    }
+    if (lines.some(teacherCal)) return { draft, note: "This offers Katie's Calendly but no demo link; a forwarded teacher should get the demo link." };
+    return { draft };
+  }
+  // A school leader: the 30-minute call, never the demo link or the teacher launch call.
+  let out = draft;
+  let changed = false;
+  if (out.includes(DEMO_LINK_PLACEHOLDER)) {
+    out = out.split('\n').filter((l) => !l.includes(DEMO_LINK_PLACEHOLDER)).join('\n');
+    changed = true;
+  }
+  if (out.includes(TEACHER_CALENDLY_URL)) {
+    out = out.split(TEACHER_CALENDLY_URL).join(CALENDLY_SCHEDULING_URL);
+    changed = true;
+  }
+  if (changed && !out.includes(CALENDLY_SCHEDULING_URL)) {
+    const withWho = /^katie$/i.test(emailAccountFirst) ? 'me' : 'Katie';
+    out = insertBeforeSignOff(out, `If it'd help to talk it through, here's a link to grab 30 minutes with ${withWho}: ${CALENDLY_SCHEDULING_URL}`, emailAccountFirst);
+  }
+  out = out.replace(/\n{3,}/g, '\n\n');
+  return changed ? { draft: out, note: 'Swapped in the 30-minute Calendly link: a school leader gets a call with Katie, not the demo.' } : { draft: out };
+}
+
+// The line just above the "-Name" sign-off (the teacher replies always end with it).
+function insertBeforeSignOff(draft: string, line: string, senderFirst: string): string {
+  const lines = draft.replace(/\s+$/, '').split('\n');
+  const i = lines.length - 1;
+  if (i > 0 && new RegExp(`^-\\s?${senderFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.?$`, 'i').test(lines[i].trim())) {
+    return [...lines.slice(0, i), line, '', lines[i]].join('\n').replace(/\n{3,}/g, '\n\n');
+  }
+  return `${draft.replace(/\s+$/, '')}\n\n${line}`;
+}
+
 // Checks the model's email before it can go anywhere. Returns why it's unusable, or null.
-function checkDraft(draft: string, senderFirst: string): string | null {
+function checkDraft(draft: string, senderFirst: string, extraLinks: string[] = []): string | null {
   const lines = draft.split('\n').map((l) => l.trim()).filter(Boolean);
   const last = lines[lines.length - 1] || '';
   // Every reply opens with "Hi [name]," or the standard "I'm so glad..." line. Anything else
@@ -327,7 +423,7 @@ function checkDraft(draft: string, senderFirst: string): string | null {
   if (leftover) return `contains an unfilled placeholder ("${leftover[0]}")`;
   for (const url of draft.match(/https?:\/\/[^\s)\]>]+/g) ?? []) {
     const u = url.replace(/[.,!?]+$/, '');
-    const ok = u.startsWith(TEACHER_CALENDLY_URL) || /^https?:\/\/(www\.)?peerteach\.org(\/[^\s]*)?$/i.test(u);
+    const ok = u.startsWith(TEACHER_CALENDLY_URL) || extraLinks.some((x) => u.startsWith(x)) || /^https?:\/\/(www\.)?peerteach\.org(\/[^\s]*)?$/i.test(u);
     if (!ok) return `contains a link that isn't allowed (${u})`;
   }
   return null;
@@ -341,8 +437,11 @@ export interface TeacherDetails {
 }
 
 export interface DraftDeps {
-  // Real link creation in production; a fake link in the replay script.
-  createDemoLink: (details: TeacherDetails) => Promise<string>;
+  // Real link creation in production; a fake link in the replay script. `forward` is set when
+  // the link is for someone the teacher forwarded us to, not the teacher.
+  createDemoLink: (details: TeacherDetails, forward?: ForwardInfo) => Promise<string>;
+  // Who wrote, when it isn't the lead (a fake in tests).
+  classify?: (p: InstantlyWebhookPayload, t: ThreadEmail[], writer: string) => Promise<WriterRole>;
 }
 
 // The teacher's own words in the latest reply, without the quoted thread under it.
@@ -372,7 +471,8 @@ export async function draftTeacherReply(
 ): Promise<TeacherResult> {
   const client = new Anthropic({ apiKey: env('ANTHROPIC_API_KEY') });
   const { to: replyTo, cc: ccEmails } = replyRecipients(thread, payload);
-  const messages: Anthropic.MessageParam[] = [{ role: 'user', content: buildContext(payload, thread, senderFirst) }];
+  const forward = await forwardInfo(payload, thread, deps.classify);
+  const messages: Anthropic.MessageParam[] = [{ role: 'user', content: buildContext(payload, thread, senderFirst, forward) }];
 
   let result: TeacherResult | null = null;
   const details: TeacherDetails = {};
@@ -448,8 +548,12 @@ export async function draftTeacherReply(
   result.ccEmails = ccEmails;
   result.replyTo = replyTo;
 
+  let forwardNote: string | undefined;
   if (result.draft) {
-    const problem = checkDraft(result.draft, senderFirst);
+    const fixed = applyForwardLinkRule(result.draft, forward, senderFirst);
+    result.draft = fixed.draft;
+    forwardNote = fixed.note;
+    const problem = checkDraft(result.draft, senderFirst, forward?.kind === 'leader' ? [CALENDLY_SCHEDULING_URL] : []);
     if (problem && result.action === 'draft') {
       result = { ...result, action: 'escalate', category: 'output_check', reason: `Draft held for review: it ${problem}.` };
     } else if (problem) {
@@ -460,7 +564,7 @@ export async function draftTeacherReply(
     // clicking Send on an escalation sends a real link too.
     if (result.draft!.includes(DEMO_LINK_PLACEHOLDER)) {
       try {
-        const url = await deps.createDemoLink(details);
+        const url = await deps.createDemoLink(details, forward && forward.kind !== 'leader_after_demo' ? forward : undefined);
         result.demoLink = url;
         result.draft = result.draft!.split(DEMO_LINK_PLACEHOLDER).join(`[${url}](${url})`);
       } catch (err) {
@@ -481,6 +585,16 @@ export async function draftTeacherReply(
   if (result.action === 'draft' && ccEmails.length) {
     result = { ...result, action: 'escalate', category: 'loop_in', reason: `Others are on this thread (${ccEmails.join(', ')}). Check who should get this before sending.` };
   }
+  if (forward) {
+    const who = forward.name || forward.writer;
+    const line = {
+      teacher: `Written for ${who}, a fellow teacher the teacher passed this to: their own demo link, not the Calendly.`,
+      leader: `Written for ${who}, a school leader the teacher passed this to: the 30-minute Calendly, not the demo link.`,
+      leader_after_demo: `Written for ${who}, a school leader who joined after the teacher's demo (the usual approval step).`,
+      unknown: `Written for ${who}, who isn't the teacher; couldn't tell their role, so check the link.`,
+    }[forward.kind];
+    result.reason = [result.reason, line, forwardNote].filter(Boolean).join(' ');
+  }
   return result;
 }
 
@@ -494,7 +608,19 @@ export async function routeTeacherReply(payload: InstantlyWebhookPayload): Promi
     const senderFirst = accountFirst || getSenderIdentity(payload.email_account).firstName;
 
     const result = await draftTeacherReply(payload, thread, senderFirst, {
-      createDemoLink: async (details) => {
+      createDemoLink: async (details, forward) => {
+        // A colleague the teacher forwarded us to: a link in their own name, at the same school.
+        if (forward) {
+          return (
+            await getOrCreateDemoLink({
+              campaignId: payload.campaign_id,
+              email: forward.writer,
+              name: cleanLastName(forward.name),
+              school: leadSchool(payload),
+              state: leadState(payload),
+            })
+          ).url;
+        }
         // A school the teacher named wins; if they moved without naming it, the district (still
         // right for a move within the district, and better than greeting them by their old school).
         const district = String(payload['district_name'] || payload['District Name'] || payload['District'] || '').trim();
