@@ -405,6 +405,7 @@ export async function markLeadInterested(
 
 export interface LeadLookup {
   id: string;
+  email?: string;
   campaignId: string;
   interestStatus: number;
   subsequenceId: string | null;
@@ -431,8 +432,13 @@ export async function findLeadByEmailAnyCampaign(leadEmail: string): Promise<Lea
     (i: any) => (i.email || '').toLowerCase() === leadEmail.toLowerCase(),
   );
   if (!match) return null;
+  return toLeadLookup(match);
+}
+
+function toLeadLookup(match: any): LeadLookup {
   return {
     id: match.id,
+    email: String(match.email ?? '').toLowerCase(),
     campaignId: match.campaign,
     interestStatus: match.lt_interest_status ?? 0,
     subsequenceId: match.subsequence_id ?? null,
@@ -441,6 +447,28 @@ export async function findLeadByEmailAnyCampaign(leadEmail: string): Promise<Lea
     agentSendStamps: parseSendStamps(match.payload?.[AGENT_SEND_VAR]),
     payload: match.payload ?? {},
   };
+}
+
+// The one lead with exactly this first and last name (case and punctuation ignored), for a
+// booking made with an address we don't have (Kelly Bower booked from her Gmail, 2026-12-09).
+// Searches by last name; null when nobody matches or more than one person does.
+export async function findLeadByFullName(firstName: string, lastName: string): Promise<LeadLookup | null> {
+  const norm = (x: unknown) => String(x ?? '').toLowerCase().normalize('NFKD').replace(/[^a-z]/g, '');
+  const first = norm(firstName), last = norm(lastName);
+  if (first.length < 2 || last.length < 2) return null;
+  const res = await instantlyRequest<{ items?: any[]; data?: any[] }>({
+    method: 'POST',
+    url: '/leads/list',
+    data: { search: lastName.trim(), limit: 100 },
+  });
+  const items = (res.items ?? res.data ?? []).filter(
+    (i: any) => norm(i.first_name ?? i.payload?.firstName) === first && norm(i.last_name ?? i.payload?.lastName) === last,
+  );
+  const emails = new Set(items.map((i: any) => String(i.email ?? '').toLowerCase()));
+  if (emails.size !== 1) return null;
+  // Same person in several campaigns: the most recently touched one.
+  items.sort((a: any, b: any) => Date.parse(b.timestamp_updated ?? 0) - Date.parse(a.timestamp_updated ?? 0));
+  return toLeadLookup(items[0]);
 }
 
 // True if an email sent at `t` (epoch seconds) is one of this agent's own sends rather than
