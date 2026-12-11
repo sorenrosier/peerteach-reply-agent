@@ -3,17 +3,23 @@ import { envOptional } from './env';
 import { postBlocks, postInfoNote } from './slack';
 import {
   CloseActivityRow,
+  CloseCallSummaryRow,
+  CloseContactRow,
   CloseEmailRow,
   CloseLeadRow,
   CloseNoteRow,
   CloseOpportunityRow,
+  CloseTaskRow,
   closeErrorText,
   closeLeadUrl,
   customFieldIds,
   listActiveOpportunityLeadIds,
   listLeadActivitiesSince,
+  listLeadCallSummariesSince,
+  listLeadContacts,
   listLeadEmailsSince,
   listLeadNotesSince,
+  listLeadOpenTasks,
   listLeadOpportunities,
   listLeads,
 } from './closeCrm';
@@ -21,6 +27,7 @@ import { LEADS_QUERY, UsageQuery, fetchUsage, salesOpsBase, teachersOf, toHealth
 import { HealthLead, SchoolUsage, addDays, aggregateSchools, chooseSchoolLeads, isDate, isFeedStale, normNces, pacificDate, parseExcludedIds, schoolYearStart } from './usageHealthRules';
 import {
   ACTIVITY_DAYS,
+  CALL_DAYS,
   CallModel,
   CheckinContext,
   DraftOutcome,
@@ -28,8 +35,12 @@ import {
   NOTES_MONTHS,
   PromptInput,
   TEMPLATE_NO_CONTEXT,
+  alreadyOnIt,
+  closeFirstName,
   codeContextLines,
+  contactFor,
   draftCheckin,
+  notClassroomTeacher,
   notDraftedLine,
   schoolStoppedLine,
   templateOutcome,
@@ -44,7 +55,8 @@ import {
   NudgeTeacher,
   PREVIEW_VERSION,
   RECENT_CONTACT_DAYS,
-  SCHOOL_CARDS_PER_WEEK,
+  SCHOOL_POSTS_PER_WEEK,
+  TEACHERS_PER_SCHOOL_POST,
   cardBlocks,
   cardData,
   contactedSince,
@@ -59,6 +71,7 @@ import {
   repliedSince,
   schoolCardBlocks,
   schoolCardsThisWeek,
+  schoolPostBlocks,
   summaryLine,
   verdict,
 } from './lapseNudgeRules';
@@ -72,6 +85,17 @@ import {
 //
 // Close is read (never written) to decide who is left alone: a school with no lead or no active
 // deal, and a teacher someone has emailed, or who has emailed us, in the last 14 days.
+//
+// After Katie's review of the first 29 cards (2026-12-10):
+// - A teacher who ran any session since the cut-off, even one with fewer than two pairs, is not
+//   carded; Approve checks again before sending, and the nightly health job turns cards whose
+//   teacher started again into "back in action" (src/checkinCardRefresh.ts).
+// - Close context includes Fathom call summaries, open tasks, upcoming meetings and longer deal
+//   notes; the card's Close lines are written by code. An open task or a recent or upcoming call on
+//   the school's own lead (or one naming the teacher) means no card. Close contact titles that are
+//   not classroom teachers (coach, TOSA, principal...) mean no card, and the name Close uses is
+//   the one in the email.
+// - One post per school with each teacher's card in its thread, once a week per school.
 //
 // Before drafting (Soren, 2026-11-29): when no teacher at a school with two or more PeerTeach
 // teachers has run a session since the lapse cut-off (the health feed), the whole school went
@@ -129,9 +153,12 @@ export interface LapseNudgeDeps {
   fetchHealth(q: UsageQuery): Promise<any>; // the usage health feed (who at a school ran sessions lately)
   leadOpportunities(leadIds: string[]): Promise<CloseOpportunityRow[]>; // every status
   leadNotesSince(leadId: string, sinceIso: string): Promise<CloseNoteRow[]>;
-  leadActivitiesSince(leadId: string, sinceIso: string): Promise<CloseActivityRow[]>; // emails with text, meetings
+  leadActivitiesSince(leadId: string, sinceIso: string): Promise<CloseActivityRow[]>; // emails with text, meetings (upcoming ones too)
+  leadCallSummariesSince(leadId: string, sinceIso: string): Promise<CloseCallSummaryRow[]>; // Fathom call summaries
+  leadOpenTasks(leadId: string): Promise<CloseTaskRow[]>;
+  leadContacts(leadId: string): Promise<CloseContactRow[]>;
   callModel: CallModel; // one Anthropic call: prompt in, raw text out
-  postCard(blocks: any[], text: string): Promise<string | undefined>; // the health channel; returns the card's ts
+  postCard(blocks: any[], text: string, threadTs?: string): Promise<string | undefined>; // the health channel (in a thread when given); returns the card's ts
   postNote(text: string): Promise<void>; // warnings and errors: the main channel
   postReport(text: string): Promise<void>; // the run's summary: the health channel
 }
@@ -159,8 +186,9 @@ export async function recordNudge(row: NudgeRecord): Promise<void> {
 const healthChannel = () => envOptional('USAGE_HEALTH_SLACK_CHANNEL') || undefined;
 const realDeps: LapseNudgeDeps = { fetchCandidates, recordNudge, leadFieldIds: () => customFieldIds('lead'), listLeads,
   activeDealLeadIds: listActiveOpportunityLeadIds, leadEmailsSince: listLeadEmailsSince,
-  fetchHealth: fetchUsage, leadOpportunities: listLeadOpportunities, leadNotesSince: listLeadNotesSince, leadActivitiesSince: listLeadActivitiesSince, callModel: callCheckinModel,
-  postCard: (blocks, text) => postBlocks(blocks, text, healthChannel()),
+  fetchHealth: fetchUsage, leadOpportunities: listLeadOpportunities, leadNotesSince: listLeadNotesSince, leadActivitiesSince: listLeadActivitiesSince,
+  leadCallSummariesSince: listLeadCallSummariesSince, leadOpenTasks: listLeadOpenTasks, leadContacts: listLeadContacts, callModel: callCheckinModel,
+  postCard: (blocks, text, threadTs) => postBlocks(blocks, text, healthChannel(), threadTs),
   postNote: (text) => postInfoNote(text),
   postReport: (text) => postInfoNote(text, healthChannel()),
 };
@@ -181,7 +209,8 @@ export interface LapseNudgeResult {
   second: number;
   heldOut: number; // newly recorded for the comparison group
   waitingContact: number; // someone was in touch in the last 14 days
-  waitingSchoolLimit: number; // the school already has 2 cards this week
+  waitingSchoolLimit: number; // the school already had its cards this week (or more than 8 are due)
+  smallSessions: number; // ran a session (any size) since the cut-off, so not really stopped
   deferred: number; // out of time
   schoolCards: number; // "whole school went quiet" cards posted
   schoolStopped: number; // teachers not drafted because their whole school went quiet
@@ -209,7 +238,7 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
   const now = opts.now ?? new Date();
   const today = pacificDate(now);
   const mode = nudgeMode();
-  const result: LapseNudgeResult = { ok: true, mode, dryRun, today, teachers: 0, cards: 0, first: 0, second: 0, heldOut: 0, waitingContact: 0, waitingSchoolLimit: 0, deferred: 0, schoolCards: 0, schoolStopped: 0, notDrafted: 0, templateDrafts: 0, leftAlone: {} };
+  const result: LapseNudgeResult = { ok: true, mode, dryRun, today, teachers: 0, cards: 0, first: 0, second: 0, heldOut: 0, waitingContact: 0, waitingSchoolLimit: 0, smallSessions: 0, deferred: 0, schoolCards: 0, schoolStopped: 0, notDrafted: 0, templateDrafts: 0, leftAlone: {} };
   const post = async (text: string, how: (text: string) => Promise<void>) => {
     if (dryRun) return;
     try { await how(text); } catch (err) { console.warn('[lapseNudges] Slack post failed:', closeErrorText(err)); }
@@ -293,16 +322,28 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
       eligible.push({ t, kind, firstSentAt, lead, district });
     }
 
-    // Who at each school ran a session since the lapse cut-off (one read of the health feed).
-    const schools: Map<string, SchoolUsage> = eligible.length
-      ? aggregateSchools(teachersOf(await deps.fetchHealth({ since: schoolYearStart(today), from: addDays(cutoff, 1), to: today })), ctx.excludedTeacherIds)
-      : new Map();
+    // Who ran any session at all since the lapse cut-off, however small (one read of the health
+    // feed with min_pairs 0). Katie, 2026-12-10: teachers who ran sessions with fewer than two pairs
+    // were carded as stopped, and so was a school where one teacher had started again.
+    const recent = eligible.length
+      ? teachersOf(await deps.fetchHealth({ since: schoolYearStart(today), from: addDays(cutoff, 1), to: today, minPairs: 0 }))
+      : [];
+    const schools: Map<string, SchoolUsage> = aggregateSchools(recent, ctx.excludedTeacherIds);
+    const ranSince = new Set<string>();
+    for (const r of recent as any[]) if (r && Number(r.sessions_window) > 0) ranSince.add(`${String(r.teacher_id)}|${normNces(r.nces_school_id)}`);
+    const stillQuiet: Eligible[] = [];
+    for (const e of eligible) {
+      if (ranSince.has(`${e.t.teacherId}|${e.t.schoolKey}`)) { leaveAlone(e.t, 'ran a session since the cut-off (fewer than 2 pairs)'); result.smallSessions++; continue; }
+      stillQuiet.push(e);
+    }
 
     // Close context, read once per lead in a run.
     const yearIso = `${addDays(today, -365 * NOTES_MONTHS / 12)}T00:00:00Z`;
     const recentActivityIso = `${addDays(today, -ACTIVITY_DAYS)}T00:00:00Z`;
-    interface LeadContext { opportunities: CloseOpportunityRow[]; notes: CloseNoteRow[]; activities: CloseActivityRow[]; emails: CloseEmailRow[] | null }
+    const callsIso = `${addDays(today, -CALL_DAYS)}T00:00:00Z`;
+    interface LeadContext { opportunities: CloseOpportunityRow[]; notes: CloseNoteRow[]; activities: CloseActivityRow[]; calls: CloseCallSummaryRow[]; tasks: CloseTaskRow[]; contacts: CloseContactRow[]; emails: CloseEmailRow[] | null }
     const leadCache = new Map<string, Promise<LeadContext>>();
+    const soft = async <T,>(what: string, leadId: string, p: Promise<T[]>): Promise<T[]> => p.catch((err) => { console.warn(`[lapseNudges] ${what} on ${leadId} not read:`, closeErrorText(err)); return []; });
     const leadContext = (leadId: string) => {
       let hit = leadCache.get(leadId);
       if (!hit) {
@@ -310,6 +351,10 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
           opportunities: await deps.leadOpportunities([leadId]),
           notes: await deps.leadNotesSince(leadId, yearIso),
           activities: await deps.leadActivitiesSince(leadId, recentActivityIso),
+          // Newer reads: a failure leaves them out rather than turning the draft into a template.
+          calls: await soft('call summaries', leadId, deps.leadCallSummariesSince(leadId, callsIso)),
+          tasks: await soft('open tasks', leadId, deps.leadOpenTasks(leadId)),
+          contacts: await soft('contacts', leadId, deps.leadContacts(leadId)),
           // Only for "was this teacher ever emailed": a lead too busy to list is "could not tell".
           emails: await deps.leadEmailsSince(leadId, yearIso).catch((err) => { console.warn(`[lapseNudges] 12-month emails on ${leadId} not read:`, closeErrorText(err)); return null; }),
         }))();
@@ -318,14 +363,18 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
       }
       return hit;
     };
-    const schoolContext = async (t: NudgeTeacher, lead: HealthLead, district: HealthLead[]): Promise<CheckinContext> => {
-      const out: CheckinContext = { opportunities: [], notes: [], activities: [], teacherEmailed: false, othersActive: null, colleagues: [] };
+    const schoolContext = async (t: NudgeTeacher, lead: HealthLead, district: HealthLead[]): Promise<CheckinContext & { contacts: CloseContactRow[] }> => {
+      const out: CheckinContext & { contacts: CloseContactRow[] } = { opportunities: [], notes: [], activities: [], tasks: [], leadsRead: [], teacherEmailed: false, othersActive: null, colleagues: [], contacts: [] };
       for (const l of [lead, ...district.slice(0, 2)]) {
         const role: LeadRole = l === lead ? 'school' : 'district';
         const c = await leadContext(l.id);
+        out.leadsRead!.push(`${role} lead ${l.name.trim() || l.id}`);
         out.opportunities.push(...c.opportunities.map((o) => ({ lead: role, statusLabel: o.statusLabel, statusType: o.statusType, note: o.note, dateUpdated: o.dateUpdated })));
         out.notes.push(...c.notes.map((n) => ({ lead: role, date: n.date, text: n.text })));
         out.activities.push(...c.activities.map((a) => ({ lead: role, kind: a.kind, date: a.date, subject: a.subject, direction: a.direction, from: a.from, to: a.to, text: a.text })));
+        out.activities.push(...c.calls.map((a) => ({ lead: role, kind: 'call' as const, date: a.date, subject: a.title, direction: '', from: '', to: [], text: a.text })));
+        out.tasks!.push(...c.tasks.map((x) => ({ lead: role, date: x.date, text: x.text })));
+        out.contacts.push(...c.contacts);
         if (c.emails === null) { if (out.teacherEmailed === false) out.teacherEmailed = null; }
         else if (t.email && contactedSince(c.emails, t.email, yearIso)) out.teacherEmailed = true;
       }
@@ -338,11 +387,11 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
 
     // A whole school that went quiet: one card for the school, no teacher emails this lapse.
     const stopped = new Set<string>();
-    for (const key of [...new Set(eligible.map((e) => e.t.schoolKey))]) {
+    for (const key of [...new Set(stillQuiet.map((e) => e.t.schoolKey))]) {
       const s = schools.get(key);
       if (!s || s.teachersEver < SCHOOL_STOPPED_MIN_TEACHERS || s.sessionsWindow > 0) continue;
       stopped.add(key);
-      const list = eligible.filter((e) => e.t.schoolKey === key);
+      const list = stillQuiet.filter((e) => e.t.schoolKey === key);
       const { lead, district } = list[0];
       const school = cardData(list[0].t, list[0].kind, lead.id, today).school;
       const names = list.map((e) => cardData(e.t, e.kind, lead.id, today).name);
@@ -358,7 +407,7 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
         if (dryRun) console.log(`[lapseNudges] would post a whole-school card for ${school} (${names.join(', ')})`);
         else {
           let contextLines: string[];
-          try { contextLines = codeContextLines(await schoolContext(list[0].t, lead, district)); } catch (err) { contextLines = [`Close could not be read for this school: ${closeErrorText(err).slice(0, 150)}`]; }
+          try { contextLines = codeContextLines(await schoolContext(list[0].t, lead, district), today); } catch (err) { contextLines = [`Close could not be read for this school: ${closeErrorText(err).slice(0, 150)}`]; }
           ts = await deps.postCard(schoolCardBlocks({ school, leadId: lead.id, leadUrl: closeLeadUrl(lead.id), teachers: names, lastSession: s.lastSessionDate, contextLines }), `Whole school went quiet: ${school}`);
           if (!ts) throw new Error(`Slack did not accept the whole-school card for ${school}, so the run stopped`);
         }
@@ -372,88 +421,114 @@ export async function runLapseNudges(opts: { dryRun?: boolean; now?: Date; clock
       notDrafted.push(schoolStoppedLine(school, names, !carded));
     }
 
-    // Drafting, a few teachers at a time. A window is filled in order (longest lapsed first) with
-    // the cheap per-teacher checks, its drafts are made at the same time, then its cards are
-    // posted and logged in that same order before the next window starts.
-    type Work =
-      | { kind: 'replied'; t: NudgeTeacher }
-      | { kind: 'draft'; t: NudgeTeacher; nudgeKind: NudgeKind; data: ReturnType<typeof cardData>; input: PromptInput; lead: HealthLead; district: HealthLead[] };
-    const queue = eligible.filter((e) => !stopped.has(e.t.schoolKey));
-    const draft = async (w: Extract<Work, { kind: 'draft' }>): Promise<DraftOutcome> => {
+    // Drafting, one school at a time (longest lapsed first): every due teacher at a school is
+    // decided together and, if any needs a check-in, the school gets one post with their cards
+    // in its thread (Katie, 2026-12-10). A school that already had cards this week waits.
+    interface Draft { t: NudgeTeacher; kind: NudgeKind; firstSentAt?: string; lead: HealthLead; district: HealthLead[]; input: PromptInput }
+    const draft = async (w: Draft): Promise<DraftOutcome & { note?: string; schoolLines?: string[] }> => {
+      let c: CheckinContext & { contacts: CloseContactRow[] };
       try {
-        w.input.context = await schoolContext(w.t, w.lead, w.district);
-        return await draftCheckin(w.input, deps.callModel);
+        c = await schoolContext(w.t, w.lead, w.district);
       } catch (err) {
         const msg = closeErrorText(err);
         console.error(`[lapseNudges] Close context for teacher ${w.t.teacherId} not read:`, msg);
         return { ...templateOutcome(w.input, TEMPLATE_NO_CONTEXT), contextLines: [`Close could not be read: ${msg.slice(0, 150)}`] };
       }
+      const schoolLines = codeContextLines(c, today);
+      const contact = contactFor(c.contacts, w.t.email);
+      if (contact && notClassroomTeacher(contact.title)) return { situation: 'known_reason', reason: `not a classroom teacher in Close (${contact.title.slice(0, 60)})`, contextLines: schoolLines, source: 'rule', schoolLines };
+      const onIt = alreadyOnIt(c, w.t, today);
+      if (onIt) return { situation: 'known_reason', reason: `${senderName()} is already on it: ${onIt}`, contextLines: schoolLines, source: 'rule', schoolLines };
+      // The name Close uses for them ("Mike"), when it differs from the account's.
+      const goesBy = contact ? closeFirstName(contact.name) : '';
+      const renamed = goesBy && goesBy.toLowerCase() !== w.t.firstName.toLowerCase();
+      w.input.teacher = renamed ? { ...w.t, firstName: goesBy } : w.t;
+      w.input.context = c;
+      const out = await draftCheckin(w.input, deps.callModel);
+      // The card shows facts from code; the model only adds its one-line reason.
+      const lines = out.source === 'model' ? [`Why a check-in (AI): ${out.reason}`] : [];
+      return { ...out, contextLines: [...lines, ...(renamed ? [`Goes by ${goesBy} in Close (the account says ${w.t.firstName})`] : [])], schoolLines, ...(renamed ? { note: goesBy } : {}) };
     };
+    // Schools in order of their longest-lapsed teacher; a window takes whole schools until it holds
+    // `concurrency` drafts, drafts them all at once, then posts school by school.
+    const bySchool = new Map<string, Eligible[]>();
+    for (const e of stillQuiet) if (!stopped.has(e.t.schoolKey)) bySchool.set(e.t.schoolKey, [...(bySchool.get(e.t.schoolKey) ?? []), e]);
+    const schoolQueue = [...bySchool.entries()];
+    interface SchoolWork { key: string; lead: HealthLead; work: Draft[] }
     let next = 0;
-    while (next < queue.length) {
-      const window: Work[] = [];
-      const reserved = new Map<string, number>(); // cards this window may post, per school
+    while (next < schoolQueue.length) {
+      const window: SchoolWork[] = [];
       let drafts = 0;
-      while (next < queue.length && drafts < concurrency) {
-        const { t, kind, firstSentAt, lead, district } = queue[next];
-        const committed = schoolCards.get(t.schoolKey) ?? 0;
-        if (committed >= SCHOOL_CARDS_PER_WEEK) { next++; result.waitingSchoolLimit++; continue; }
-        // The limit may only be reached by a draft in this window that is not posted yet (it may
-        // turn out not to need a card): decide this teacher in the next window.
-        if (committed + (reserved.get(t.schoolKey) ?? 0) >= SCHOOL_CARDS_PER_WEEK) break;
-        if (clock() - t0 > RUN_BUDGET_MS) { result.deferred += queue.length - next; next = queue.length; break; }
+      while (next < schoolQueue.length && drafts < concurrency) {
+        const [key, list] = schoolQueue[next];
+        if ((schoolCards.get(key) ?? 0) >= SCHOOL_POSTS_PER_WEEK) { next++; result.waitingSchoolLimit += list.length; continue; }
+        if (clock() - t0 > RUN_BUDGET_MS) { result.deferred += schoolQueue.slice(next).reduce((n, [, l]) => n + l.length, 0); next = schoolQueue.length; break; }
         next++;
-
-        // Only now the per-teacher Close calls: emails on the school lead and its district lead(s).
-        const sinceIso = firstSentAt && Date.parse(firstSentAt) < Date.parse(recentIso) ? firstSentAt : recentIso;
-        const emails: CloseEmailRow[] = [];
-        for (const l of [lead, ...district.slice(0, 2)]) emails.push(...(await deps.leadEmailsSince(l.id, sinceIso)));
-        if (kind === 'second' && firstSentAt && repliedSince(emails, t.email, firstSentAt)) { window.push({ kind: 'replied', t }); continue; }
-        if (contactedSince(emails, t.email, recentIso)) { result.waitingContact++; console.log(`[lapseNudges] teacher ${t.teacherId}: waiting (in touch in the last ${RECENT_CONTACT_DAYS} days)`); continue; }
-
-        const data = cardData(t, kind, lead.id, today);
-        if (dryRun) {
-          // No Close context and no model call in a dry run: it only works out who is due.
-          console.log(`[lapseNudges] would draft a ${kind} check-in for teacher ${t.teacherId} at ${data.school} (last session ${t.lastSessionDate}, lead ${lead.id})`);
-          schoolCards.set(t.schoolKey, committed + 1);
-          result.cards++;
-          result[kind]++;
-          continue;
+        const { lead, district } = list[0];
+        const work: Draft[] = [];
+        for (const { t, kind, firstSentAt } of list) {
+          if (work.length >= TEACHERS_PER_SCHOOL_POST) { result.waitingSchoolLimit++; continue; }
+          // The per-teacher Close calls: emails on the school lead and its district lead(s).
+          const sinceIso = firstSentAt && Date.parse(firstSentAt) < Date.parse(recentIso) ? firstSentAt : recentIso;
+          const emails: CloseEmailRow[] = [];
+          for (const l of [lead, ...district.slice(0, 2)]) emails.push(...(await deps.leadEmailsSince(l.id, sinceIso)));
+          if (kind === 'second' && firstSentAt && repliedSince(emails, t.email, firstSentAt)) {
+            // Recorded, so the same lookup isn't repeated on every run for the rest of the lapse.
+            if (!dryRun) await record(t, 'second', 'skipped', { actor: 'job', note: 'teacher replied' });
+            leaveAlone(t, 'replied to the first check-in');
+            continue;
+          }
+          if (contactedSince(emails, t.email, recentIso)) { result.waitingContact++; console.log(`[lapseNudges] teacher ${t.teacherId}: waiting (in touch in the last ${RECENT_CONTACT_DAYS} days)`); continue; }
+          if (dryRun) {
+            // No Close context and no model call in a dry run: it only works out who is due.
+            console.log(`[lapseNudges] would draft a ${kind} check-in for teacher ${t.teacherId} at ${t.schoolName} (last session ${t.lastSessionDate}, lead ${lead.id})`);
+            result.cards++;
+            result[kind]++;
+            continue;
+          }
+          work.push({ t, kind, firstSentAt, lead, district, input: { kind, teacher: t, today, senderName: senderName(), firstSentAt, context: { opportunities: [], notes: [], activities: [], teacherEmailed: null, othersActive: null, colleagues: [] } } });
         }
-        reserved.set(t.schoolKey, (reserved.get(t.schoolKey) ?? 0) + 1);
-        drafts++;
-        window.push({ kind: 'draft', t, nudgeKind: kind, data, lead, district, input: { kind, teacher: t, today, senderName: senderName(), firstSentAt, context: { opportunities: [], notes: [], activities: [], teacherEmailed: null, othersActive: null, colleagues: [] } } });
+        if (!work.length) continue;
+        window.push({ key, lead, work });
+        drafts += work.length;
       }
-      const outcomes = await Promise.all(window.map((w) => (w.kind === 'draft' ? draft(w) : Promise.resolve(null))));
+      const all = window.flatMap((w) => w.work);
+      const outcomes = new Map<Draft, Awaited<ReturnType<typeof draft>>>();
+      await Promise.all(all.map(async (w) => { outcomes.set(w, await draft(w)); }));
 
-      for (let k = 0; k < window.length; k++) {
-        const w = window[k];
-        const t = w.t;
-        if (w.kind === 'replied') {
-          // Recorded, so the same lookup isn't repeated on every run for the rest of the lapse.
-          if (!dryRun) await record(t, 'second', 'skipped', { actor: 'job', note: 'teacher replied' });
-          leaveAlone(t, 'replied to the first check-in');
-          continue;
+      for (const { key, lead, work } of window) {
+        const cards: Array<{ w: Draft; o: Awaited<ReturnType<typeof draft>> }> = [];
+        for (const w of work) {
+          const o = outcomes.get(w)!;
+          const data = cardData(w.t, w.kind, lead.id, today);
+          if (o.errors) console.warn(`[lapseNudges] teacher ${w.t.teacherId}: template draft (${o.errors.join('; ').slice(0, 500)})`);
+          if (o.situation !== 'check_in') {
+            // In preview nothing is decided: shown in the summary, decided again in draft or live.
+            if (mode === 'preview') await record(w.t, w.kind, 'previewed', { actor: 'job', note: previewOutcomeNote(o.situation, o.reason) });
+            else await record(w.t, w.kind, 'skipped', { actor: 'job', note: `${o.situation}: ${o.reason}`.slice(0, 300) });
+            leaveAlone(w.t, o.situation === 'pilot_ended' ? 'pilot ended' : o.source === 'rule' ? o.reason.split(':')[0] : 'known reason');
+            result.notDrafted++;
+            notDrafted.push(notDraftedLine(data.name, data.school, o.situation, o.reason));
+            continue;
+          }
+          cards.push({ w, o });
         }
-        const outcome = outcomes[k]!;
-        const { nudgeKind: kind, data, lead } = w;
-        if (outcome.errors) console.warn(`[lapseNudges] teacher ${t.teacherId}: template draft (${outcome.errors.join('; ').slice(0, 500)})`);
-        if (outcome.situation !== 'check_in') {
-          // In preview nothing is decided: shown in the summary, decided again in draft or live.
-          if (mode === 'preview') await record(t, kind, 'previewed', { actor: 'job', note: previewOutcomeNote(outcome.situation, outcome.reason) });
-          else await record(t, kind, 'skipped', { actor: 'job', note: `${outcome.situation}: ${outcome.reason}`.slice(0, 300) });
-          leaveAlone(t, outcome.situation === 'pilot_ended' ? 'pilot ended' : 'known reason');
-          result.notDrafted++;
-          notDrafted.push(notDraftedLine(data.name, data.school, outcome.situation, outcome.reason));
-          continue;
+        if (!cards.length) continue;
+
+        const display = (c: (typeof cards)[number]) => { const d = cardData(c.w.t, c.w.kind, lead.id, today); return c.o.note ? { ...d, name: `${c.o.note} ${c.w.t.lastName}`.trim().slice(0, 80) } : d; };
+        const school = display(cards[0]).school;
+        const parent = await deps.postCard(schoolPostBlocks({ school, leadUrl: closeLeadUrl(lead.id), teachers: cards.map((c) => display(c).name), contextLines: cards[0].o.schoolLines ?? [], mode }), `Check-ins at ${school}`);
+        if (!parent) throw new Error(`Slack did not accept the post for ${school}, so the run stopped`);
+        for (const c of cards) {
+          const data = display(c);
+          if (c.o.source === 'template') result.templateDrafts++;
+          const ts = await deps.postCard(cardBlocks(data, c.o.email!, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(lead.id), contextLines: c.o.contextLines, draftNote: c.o.draftNote }), `Check-in for ${data.name} at ${data.school}`, parent);
+          if (!ts) throw new Error(`Slack did not accept the card for teacher ${c.w.t.teacherId}, so the run stopped`);
+          await record(c.w.t, c.w.kind, mode === 'preview' ? 'previewed' : 'drafted', { slack_ts: ts, actor: 'job', ...(mode === 'preview' ? { note: PREVIEW_VERSION } : { subject: c.o.email!.subject, body: c.o.email!.body }) });
+          schoolCards.set(key, (schoolCards.get(key) ?? 0) + 1);
+          result.cards++;
+          result[c.w.kind]++;
         }
-        if (outcome.source === 'template') result.templateDrafts++;
-        const ts = await deps.postCard(cardBlocks(data, outcome.email!, { mode, sender: senderLabel(), leadUrl: closeLeadUrl(lead.id), contextLines: outcome.contextLines, draftNote: outcome.draftNote }), `Check-in for ${data.name} at ${data.school}`);
-        if (!ts) throw new Error(`Slack did not accept the card for teacher ${t.teacherId}, so the run stopped`);
-        await record(t, kind, mode === 'preview' ? 'previewed' : 'drafted', { slack_ts: ts, actor: 'job', ...(mode === 'preview' ? { note: PREVIEW_VERSION } : { subject: outcome.email!.subject, body: outcome.email!.body }) });
-        schoolCards.set(t.schoolKey, (schoolCards.get(t.schoolKey) ?? 0) + 1);
-        result.cards++;
-        result[kind]++;
       }
     }
 

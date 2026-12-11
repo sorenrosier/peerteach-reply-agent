@@ -60,7 +60,20 @@ function uniboxButton(payload: InstantlyWebhookPayload) {
 
 // `channel` is for reports that have their own channel. If posting there fails (the bot was never
 // invited, the ID is wrong) the message goes to the main channel instead, so it is never lost.
-async function postMessage(blocks: any[], fallbackText: string, channel?: string): Promise<string | undefined> {
+async function postMessage(blocks: any[], fallbackText: string, channel?: string, threadTs?: string): Promise<string | undefined> {
+  if (threadTs) {
+    // A reply in a thread: only where its parent is. The parent may have fallen back to the main
+    // channel, so that is tried second. No webhook fallback (it can't post into a thread).
+    for (const ch of [...new Set([channel || env('SLACK_CHANNEL_ID'), env('SLACK_CHANNEL_ID')])]) {
+      try {
+        const res = await client().chat.postMessage({ channel: ch, thread_ts: threadTs, text: fallbackText, blocks });
+        return res.ts as string | undefined;
+      } catch (err) {
+        console.error(`[slack] thread reply in ${ch} failed:`, err instanceof Error ? err.message : String(err));
+      }
+    }
+    return undefined;
+  }
   if (channel && channel !== env('SLACK_CHANNEL_ID')) {
     try {
       const res = await client().chat.postMessage({ channel, text: fallbackText, blocks });
@@ -717,8 +730,8 @@ export async function postInfoNote(text: string, channel?: string): Promise<void
 
 // A card built by its own module (blocks and all), e.g. the check-in cards of src/lapseNudges.ts.
 // Returns the message's timestamp, or undefined when it could not be posted with the bot token.
-export async function postBlocks(blocks: any[], fallbackText: string, channel?: string): Promise<string | undefined> {
-  return postMessage(blocks, fallbackText, channel);
+export async function postBlocks(blocks: any[], fallbackText: string, channel?: string, threadTs?: string): Promise<string | undefined> {
+  return postMessage(blocks, fallbackText, channel, threadTs);
 }
 
 // Opens a modal for whoever just clicked. The trigger_id of a click is only good for 3 seconds.
@@ -733,9 +746,12 @@ export async function updateMessage(channel: string, ts: string, text: string, b
 
 // The blocks a message holds right now, or null when it can't be read (the bot needs the
 // channel's history scope: channels:history, or groups:history for a private channel).
-export async function fetchMessageBlocks(channel: string, ts: string): Promise<any[] | null> {
+// `threadTs`: the message is a reply in that thread (history does not list replies).
+export async function fetchMessageBlocks(channel: string, ts: string, threadTs?: string): Promise<any[] | null> {
   try {
-    const res = await client().conversations.history({ channel, latest: ts, oldest: ts, inclusive: true, limit: 1 });
+    const res = threadTs && threadTs !== ts
+      ? await client().conversations.replies({ channel, ts: threadTs, latest: ts, oldest: ts, inclusive: true, limit: 1 })
+      : await client().conversations.history({ channel, latest: ts, oldest: ts, inclusive: true, limit: 1 });
     const msg = (res.messages ?? []).find((m: any) => m.ts === ts);
     return msg ? ((msg as any).blocks ?? []) : null;
   } catch (err) {
@@ -783,4 +799,30 @@ export async function updateViaResponseUrl(
       err instanceof Error ? err.message : String(err),
     );
   }
+}
+
+// The channel's messages since `oldestTs`, with the replies of every thread among them, oldest
+// first (up to about 2,000). For the nightly check-in card refresh (src/checkinCardRefresh.ts).
+export interface ChannelMessage { ts: string; threadTs?: string; blocks: any[] }
+export async function listChannelMessages(channel: string, oldestTs: string): Promise<ChannelMessage[]> {
+  const out: ChannelMessage[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const res: any = await client().conversations.history({ channel, oldest: oldestTs, limit: 200, ...(cursor ? { cursor } : {}) });
+    for (const m of (res.messages ?? []) as any[]) {
+      out.push({ ts: String(m.ts), blocks: m.blocks ?? [] });
+      if (Number(m.reply_count) > 0) {
+        let rc: string | undefined;
+        for (let p = 0; p < 5; p++) {
+          const r: any = await client().conversations.replies({ channel, ts: String(m.ts), limit: 200, ...(rc ? { cursor: rc } : {}) });
+          for (const x of (r.messages ?? []) as any[]) if (String(x.ts) !== String(m.ts)) out.push({ ts: String(x.ts), threadTs: String(m.ts), blocks: x.blocks ?? [] });
+          rc = r.response_metadata?.next_cursor || undefined;
+          if (!rc) break;
+        }
+      }
+    }
+    cursor = res.response_metadata?.next_cursor || undefined;
+    if (!cursor) break;
+  }
+  return out.sort((a, b) => Number(a.ts) - Number(b.ts));
 }

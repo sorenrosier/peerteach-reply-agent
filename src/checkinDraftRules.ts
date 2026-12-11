@@ -15,12 +15,21 @@ export { quietSincePhrase };
 export type Situation = 'check_in' | 'pilot_ended' | 'known_reason';
 const SITUATIONS: readonly string[] = ['check_in', 'pilot_ended', 'known_reason'];
 
-export const CONTEXT_CAP = 12_000; // characters of Close context sent to the model
+// Raised 2026-12-10: Katie keeps most of what she learns in long deal notes and Fathom call
+// summaries on the district lead, and the old 600-character cut lost it.
+export const CONTEXT_CAP = 24_000; // characters of Close context sent to the model
 export const NOTE_CHARS = 1_500;
 export const BODY_CHARS = 600;
-export const OPP_NOTE_CHARS = 600;
+export const OPP_NOTE_CHARS = 2_500;
+export const CALL_CHARS = 4_000;
 export const NOTES_MONTHS = 12;
 export const ACTIVITY_DAYS = 60;
+export const CALL_DAYS = 120; // call summaries this recent are read
+// Katie is already on it (2026-12-10): no teacher card when the school's own lead has an open task,
+// a call in the last RECENT_CALL_DAYS days or a meeting in the next UPCOMING_MEETING_DAYS days, or
+// when this teacher is on such a meeting.
+export const RECENT_CALL_DAYS = 30;
+export const UPCOMING_MEETING_DAYS = 120; // LVJUSD's renewal call was booked two months out
 export const REASON_CHARS = 120;
 export const CONTEXT_LINE_CHARS = 200;
 export const WORDS: Record<NudgeKind, [number, number]> = { first: [60, 110], second: [40, 70] };
@@ -30,12 +39,15 @@ export const WORDS: Record<NudgeKind, [number, number]> = { first: [60, 110], se
 export type LeadRole = 'school' | 'district';
 export interface CtxOpportunity { lead: LeadRole; statusLabel: string; statusType: string; note: string; dateUpdated: string }
 export interface CtxNote { lead: LeadRole; date: string; text: string }
-export interface CtxActivity { lead: LeadRole; kind: 'email' | 'meeting'; date: string; subject: string; direction: string; from: string; to: string[]; text: string }
+export interface CtxActivity { lead: LeadRole; kind: 'email' | 'meeting' | 'call'; date: string; subject: string; direction: string; from: string; to: string[]; text: string }
+export interface CtxTask { lead: LeadRole; date: string; text: string }
 
 export interface CheckinContext {
   opportunities: CtxOpportunity[];
   notes: CtxNote[]; // last 12 months
-  activities: CtxActivity[]; // emails and meetings, last 60 days
+  activities: CtxActivity[]; // emails and meetings (last 60 days, plus upcoming meetings), call summaries (last 120 days)
+  tasks?: CtxTask[]; // open tasks
+  leadsRead?: string[]; // e.g. "school lead Arroyo Seco Elementary", shown on the card so a missing district is visible
   teacherEmailed: boolean | null; // any email to or from the teacher in the last 12 months; null = could not tell
   othersActive: number | null; // other teachers at the school with a session since the lapse cut-off; null = unknown
   colleagues: string[]; // other teachers' names at the school (never to appear in an email)
@@ -63,7 +75,7 @@ const oneLine = (s: string, n: number) => clip(String(s ?? '').replace(/\s+/g, '
 const day = (iso: string) => String(iso ?? '').slice(0, 10) || '(no date)';
 const byDateDesc = <T extends { date: string }>(a: T, b: T) => String(b.date).localeCompare(String(a.date));
 
-interface Item { date: string; section: 'opp' | 'note' | 'activity'; text: string }
+interface Item { date: string; section: 'opp' | 'note' | 'activity' | 'task'; text: string }
 
 function items(ctx: CheckinContext): Item[] {
   const out: Item[] = [];
@@ -74,9 +86,12 @@ function items(ctx: CheckinContext): Item[] {
   for (const a of ctx.activities) {
     const head = a.kind === 'meeting'
       ? `- [${day(a.date)}] meeting on the ${a.lead} lead: "${oneLine(a.subject, 120)}"`
-      : `- [${day(a.date)}] ${a.direction || 'email'} email on the ${a.lead} lead, from ${a.from || '?'} to ${a.to.slice(0, 4).join(', ') || '?'}: "${oneLine(a.subject, 120)}"`;
-    out.push({ date: a.date, section: 'activity', text: a.text ? `${head}\n${clip(a.text, BODY_CHARS)}` : head });
+      : a.kind === 'call'
+        ? `- [${day(a.date)}] call summary on the ${a.lead} lead (${oneLine(a.subject, 60)}):`
+        : `- [${day(a.date)}] ${a.direction || 'email'} email on the ${a.lead} lead, from ${a.from || '?'} to ${a.to.slice(0, 4).join(', ') || '?'}: "${oneLine(a.subject, 120)}"`;
+    out.push({ date: a.date, section: 'activity', text: a.text ? `${head}\n${clip(a.text, a.kind === 'call' ? CALL_CHARS : BODY_CHARS)}` : head });
   }
+  for (const t of ctx.tasks ?? []) out.push({ date: t.date, section: 'task', text: `- [due ${day(t.date)}] open task on the ${t.lead} lead: ${oneLine(t.text, 200)}` });
   return out;
 }
 
@@ -99,7 +114,8 @@ export function contextText(ctx: CheckinContext, cap = CONTEXT_CAP): { text: str
   const text = [
     section('opp', 'OPPORTUNITIES (all statuses, newest first):', '(none on file)'),
     section('note', `NOTES (last ${NOTES_MONTHS} months, newest first):`, '(none)'),
-    section('activity', `EMAILS AND MEETINGS (last ${ACTIVITY_DAYS} days, newest first):`, '(none)'),
+    section('activity', `CALL SUMMARIES, EMAILS AND MEETINGS (emails last ${ACTIVITY_DAYS} days, calls last ${CALL_DAYS} days, upcoming meetings included; newest first):`, '(none)'),
+    section('task', 'OPEN TASKS:', '(none)'),
     ...(dropped ? [`(${dropped} older item${dropped === 1 ? '' : 's'} left out to keep this short)`] : []),
   ].join('\n\n');
   return { text, dropped };
@@ -123,6 +139,7 @@ SITUATION. Choose one, using the facts and the Close CRM context:
 - "known_reason": the notes or emails explain why this teacher stopped (on leave, moved school or role, left teaching, or it was already discussed with ${senderName}). No email is written.
 - "check_in": everything else, including when the context says nothing relevant. Write the email.
 Choose pilot_ended or known_reason only when the context clearly says so for this school or this teacher. An active or won opportunity means the school is still a customer. Do not guess.
+If a call summary, note or email names this teacher (by first or last name) and says why their usage dropped or that ${senderName} already discussed them with the school (retiring, on leave, new principal, being followed up by the district), choose known_reason.
 
 THE EMAIL (check_in only). Write as ${senderName}: warm, natural, a real person writing to a teacher.
 - First check-in: 60 to 110 words, the shape of the style example: notice they were on a roll, say it has been quiet since the time given in the facts, an understanding line, ask what got in the way, offer a couple of hacks for running quicker sessions that keep the learning benefits, invite a 20 minute chat this week, sign "${senderName}".
@@ -142,7 +159,8 @@ ${STYLE_EXAMPLE.replace(/\nKatie$/, `\n${senderName}`)}
 ANSWER with ONLY one JSON object and nothing else:
 {"situation": "check_in" | "pilot_ended" | "known_reason", "reason": string, "context_lines": string[], "subject": string, "body": string}
 - reason: at most 120 characters, saying what in the context led to the situation (for check_in, why a check-in fits). Grounded in the context; never invented.
-- context_lines: 2 or 3 short bullets for the teammate approving: what Close says that matters for this teacher (deal status, what the notes or recent emails say). Each grounded in the context. If Close says little, say that.
+- context_lines: 2 or 3 short bullets for the teammate approving: what Close says that matters for this teacher. Each grounded in the context.
+- In reason and context_lines, only state what the context shows. Never say that Close has no notes, deals or emails (part of Close may not have been read), and never give dates such as when someone was onboarded or started unless the context states them.
 - subject and body: the email for check_in; empty strings otherwise. Use \\n for line breaks in body.`;
 }
 
@@ -239,16 +257,71 @@ export function checkDraft(raw: string, o: CheckOptions): { ok: true; draft: Mod
 
 // ---- when the model can't be used: the template, and a plain summary of Close ----
 
-export function codeContextLines(ctx: CheckinContext): string[] {
-  const opp = [...ctx.opportunities].sort((a, b) => b.dateUpdated.localeCompare(a.dateUpdated))[0];
-  const note = [...ctx.notes].sort(byDateDesc)[0];
+// What the card says about Close: made by code from what was read, never by the model, so it can't
+// claim something is missing that simply wasn't looked at (Katie, 2026-12-10).
+export function codeContextLines(ctx: CheckinContext, today?: string): string[] {
+  const opp = [...ctx.opportunities].sort((a, b) => (b.statusType === 'active' ? 1 : 0) - (a.statusType === 'active' ? 1 : 0) || b.dateUpdated.localeCompare(a.dateUpdated))[0];
+  const latest = [
+    ...ctx.notes.map((n) => ({ date: n.date, what: 'note', lead: n.lead, text: n.text })),
+    ...ctx.activities.filter((a) => a.kind === 'call' || (a.kind === 'meeting' && (!today || day(a.date) <= today))).map((a) => ({ date: a.date, what: a.kind === 'call' ? 'call summary' : 'meeting', lead: a.lead, text: a.kind === 'call' ? a.text : a.subject })),
+  ].sort(byDateDesc)[0];
+  const upcoming = today ? ctx.activities.filter((a) => a.kind === 'meeting' && day(a.date) > today).sort((a, b) => a.date.localeCompare(b.date))[0] : undefined;
+  const tasks = ctx.tasks ?? [];
+  const firstLine = (s: string) => oneLine(s.split('\n').map((l) => l.trim()).find((l) => l && !/^(view recording|https?:)/i.test(l)) ?? '', 140);
   return [
-    opp ? `Latest opportunity: "${oneLine(opp.statusLabel, 60)}" (${opp.statusType || 'unknown'}, ${opp.lead} lead), updated ${day(opp.dateUpdated)}` : 'Close has no opportunity on the school or district lead',
-    note ? `Latest note (${day(note.date)}): ${oneLine(note.text.split('\n').find((l) => l.trim()) ?? '', 140)}` : `No notes in the last ${NOTES_MONTHS} months`,
-  ];
+    ...(ctx.leadsRead?.length ? [`Read: ${ctx.leadsRead.join(' and ')}`] : []),
+    opp ? `Deal: "${oneLine(opp.statusLabel, 60)}" (${opp.statusType || 'unknown'}, ${opp.lead} lead), updated ${day(opp.dateUpdated)}` : 'No deal on the leads read',
+    ...(latest ? [`Latest ${latest.what} (${day(latest.date)}, ${latest.lead} lead): ${firstLine(latest.text)}`] : []),
+    ...(upcoming ? [`Upcoming meeting ${day(upcoming.date)} (${upcoming.lead} lead): ${oneLine(upcoming.subject, 80)}`] : []),
+    ...(tasks.length ? [`Open task${tasks.length === 1 ? '' : 's'}: ${tasks.slice(0, 2).map((t) => `${oneLine(t.text, 70)} (${t.lead} lead)`).join('; ')}`] : []),
+  ].slice(0, 4);
 }
 
-export type DraftSource = 'model' | 'template';
+// ---- someone is already on it, or this isn't a classroom teacher (pure, 2026-12-10) ----
+
+const within = (d: string, from: string, to: string) => !!d && d >= from && d <= to;
+const addDaysIso = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+
+// Why Katie is already on it for this teacher, or null. School lead only, plus anything that names
+// the teacher: a district call about eleven schools is context for the draft, not a reason to stay
+// quiet (she still sent four LVJUSD check-ins after one).
+export function alreadyOnIt(ctx: CheckinContext, teacher: { email: string; firstName: string; lastName: string }, today: string): string | null {
+  const recentFrom = addDaysIso(today, -RECENT_CALL_DAYS);
+  const ahead = addDaysIso(today, UPCOMING_MEETING_DAYS);
+  const email = teacher.email.toLowerCase();
+  const fullName = [teacher.firstName, teacher.lastName].filter(Boolean).join(' ').toLowerCase();
+  const names = (s: string) => (!!email && s.toLowerCase().includes(email)) || (fullName.length > 3 && s.toLowerCase().includes(fullName));
+  for (const t of ctx.tasks ?? []) {
+    if (t.lead === 'school' || names(t.text)) return `open task in Close: "${oneLine(t.text, 80)}"`;
+  }
+  for (const a of ctx.activities) {
+    const d = day(a.date);
+    const aboutTeacher = a.to.includes(email) || names(`${a.subject}\n${a.text}`);
+    if (a.kind === 'meeting' && d > today && d <= ahead && (a.lead === 'school' || aboutTeacher)) return `meeting on the calendar for ${d}: "${oneLine(a.subject, 60)}"`;
+    if ((a.kind === 'meeting' || a.kind === 'call') && within(d, recentFrom, today) && (a.lead === 'school' || aboutTeacher)) return `${a.kind === 'call' ? 'call' : 'meeting'} with the school on ${d}: "${oneLine(a.subject, 60)}"`;
+  }
+  return null;
+}
+
+// Coaches, TOSAs and administrators run sessions too, but a "your class went quiet" email is wrong
+// for them (Rebecca Tabbal, a math coach, 2026-12-10).
+const NOT_CLASSROOM = /\b(coach|coaches|tosa|principal|director|coordinator|superintendent|administrator|dean)\b/i;
+export const notClassroomTeacher = (title: string) => NOT_CLASSROOM.test(title);
+
+// The Close contact for this teacher's address, if any.
+export function contactFor<T extends { emails: string[] }>(contacts: T[], email: string): T | null {
+  const e = email.trim().toLowerCase();
+  return e ? contacts.find((c) => c.emails.includes(e)) ?? null : null;
+}
+
+// The first name Close uses for the teacher when it differs from the product's ("Mike" for an
+// account named Glen): the contact's first word, if it is a plausible name.
+export function closeFirstName(contactName: string): string {
+  const first = contactName.trim().split(/\s+/)[0] ?? '';
+  return /^[A-Za-z][A-Za-z'-]{1,30}$/.test(first) ? first : '';
+}
+
+export type DraftSource = 'model' | 'template' | 'rule'; // rule: decided by code (already on it, not a classroom teacher)
 export interface DraftOutcome {
   situation: Situation;
   reason: string;
@@ -266,7 +339,7 @@ export const TEMPLATE_NO_CONTEXT = 'Template draft: Close could not be read, so 
 export type CallModel = (prompt: CheckinPrompt) => Promise<string>;
 
 export function templateOutcome(p: PromptInput, draftNote: string, errors?: string[]): DraftOutcome {
-  return { situation: 'check_in', reason: 'template draft', contextLines: codeContextLines(p.context), email: buildEmail(p.kind, p.teacher, p.today, { senderName: p.senderName }), source: 'template', draftNote, ...(errors ? { errors } : {}) };
+  return { situation: 'check_in', reason: 'template draft', contextLines: codeContextLines(p.context, p.today), email: buildEmail(p.kind, p.teacher, p.today, { senderName: p.senderName }), source: 'template', draftNote, ...(errors ? { errors } : {}) };
 }
 
 // One model call, and one retry listing what was wrong. Anything else ends in the template.

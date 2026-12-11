@@ -11,6 +11,8 @@ import {
   cardData,
   cardIsOpen,
   classPhrase,
+  openCardData,
+  schoolPostBlocks,
   contactedSince,
   doneBlocks,
   isHeldOut,
@@ -36,6 +38,8 @@ import {
 } from '../src/lapseNudgeRules';
 import { LapseNudgeDeps, NudgeRecord, runLapseNudges } from '../src/lapseNudges';
 import type { CheckinContext, CheckinPrompt } from '../src/checkinDraftRules';
+import { alreadyOnIt, closeFirstName, codeContextLines, notClassroomTeacher } from '../src/checkinDraftRules';
+import { refreshCheckinCards } from '../src/checkinCardRefresh';
 import { CONTEXT_CAP, TEMPLATE_API_ERROR, TEMPLATE_FAILED_CHECKS, TEMPLATE_NO_CONTEXT, buildPrompt, checkDraft, contextText, draftCheckin, emailProblems, quietSincePhrase, STYLE_EXAMPLE } from '../src/checkinDraftRules';
 import { SCHOOL_STOPPED_MIN_TEACHERS } from '../src/lapseNudges';
 import { NudgeActionDeps, applyLapseNudgeEdit, handleLapseNudgeAction, isLapseNudgeAction, isLapseNudgeModal, lapseNudgeEditErrors, teacherTimeZone } from '../src/lapseNudgeActions';
@@ -107,9 +111,11 @@ const healthFrom = (teachers: any[]) => ({ ok: true, latest_usage_date: '2026-12
   ...[...new Set(teachers.map((t) => t.nces_school_id))].map((s, i) => ({ teacher_id: `colleague_${i}`, nces_school_id: s, sessions_year: 9, sessions_window: 2, last_session_date: '2026-12-07' })),
 ] });
 
-interface Fake { deps: LapseNudgeDeps; cards: Array<{ blocks: any[]; text: string }>; rows: NudgeRecord[]; warnings: string[]; reports: string[]; fetches: any[]; emailCalls: Array<{ leadId: string; since: string }>; listed: number; prompts: CheckinPrompt[]; healthQueries: any[] }
+// `cards` are the teacher and whole-school cards; `posts` the per-school posts whose threads hold
+// the teacher cards (`thread` on a card is its post's ts).
+interface Fake { deps: LapseNudgeDeps; cards: Array<{ blocks: any[]; text: string; thread?: string }>; posts: Array<{ blocks: any[]; text: string; ts: string }>; rows: NudgeRecord[]; warnings: string[]; reports: string[]; fetches: any[]; emailCalls: Array<{ leadId: string; since: string }>; listed: number; prompts: CheckinPrompt[]; healthQueries: any[] }
 function fake(teachers: any[], over: Partial<LapseNudgeDeps> = {}, emails: Record<string, CloseEmailRow[]> = {}): Fake {
-  const f: Fake = { cards: [], rows: [], warnings: [], reports: [], fetches: [], emailCalls: [], listed: 0, prompts: [], healthQueries: [], deps: null as any };
+  const f: Fake = { cards: [], posts: [], rows: [], warnings: [], reports: [], fetches: [], emailCalls: [], listed: 0, prompts: [], healthQueries: [], deps: null as any };
   f.deps = {
     fetchCandidates: async (q) => { f.fetches.push(q); return feed(teachers); },
     recordNudge: async (r) => { f.rows.push(r); },
@@ -121,8 +127,15 @@ function fake(teachers: any[], over: Partial<LapseNudgeDeps> = {}, emails: Recor
     leadOpportunities: async () => [],
     leadNotesSince: async () => [],
     leadActivitiesSince: async () => [],
+    leadCallSummariesSince: async () => [],
+    leadOpenTasks: async () => [],
+    leadContacts: async () => [],
     callModel: async (p) => { f.prompts.push(JSON.parse(JSON.stringify(p))); return goodModel(p); },
-    postCard: async (blocks, text) => { f.cards.push({ blocks, text }); return `17000000${f.cards.length}.000100`; },
+    postCard: async (blocks, text, thread) => {
+      if (text.startsWith('Check-ins at ')) { const ts = `18000000${f.posts.length + 1}.000100`; f.posts.push({ blocks, text, ts }); return ts; }
+      f.cards.push({ blocks, text, ...(thread ? { thread } : {}) });
+      return `17000000${f.cards.length}.000100`;
+    },
     postNote: async (text) => { f.warnings.push(text); },
     postReport: async (text) => { f.reports.push(text); },
     ...over,
@@ -154,6 +167,7 @@ function clickFake(over: Partial<NudgeActionDeps> = {}, leadEmails: CloseEmailRo
     openModal: async (triggerId, view) => { f.modals.push({ triggerId, view }); },
     updateMessage: async (channel, ts, text, blocks) => { f.messageUpdates.push({ channel, ts, text, blocks }); },
     messageBlocks: async () => f.current, // the card as Slack holds it now
+    sessionAfter: async () => '', // no session since the card's lapse began
     tellUser: async (channel, user, text) => { f.toldUsers.push({ channel, user, text }); },
     postNote: async (text) => { f.notes.push(text); },
     ...over,
@@ -287,29 +301,32 @@ async function main() {
     const monday = teacher({ teacher_id: 'm', nudges: [nudge('first', 'drafted', '2026-12-07T16:00:00Z')] });
     assert.deepStrictEqual([...schoolCardsThisWeek([monday], TODAY, 'live')], [['63513007356', 1]]);
   });
-  await check('run: at most 2 cards per school per week, longest lapsed first, the rest wait', async () => {
+  await check('run: every due teacher at a school under one post (cards in its thread), longest lapsed first', async () => {
     process.env.LAPSE_NUDGE_MODE = 'live';
     const f = fake([
       raw({ teacher_id: 'newest', last_session_date: '2026-11-05', email: 'n@srvusd.net' }),
       raw({ teacher_id: 'oldest', last_session_date: '2026-10-01', email: 'o@srvusd.net' }),
       raw({ teacher_id: 'middle', last_session_date: '2026-10-20', email: 'm@srvusd.net' }),
-      raw({ teacher_id: 'other', nces_school_id: '000000000888', last_session_date: '2026-11-10', email: 'x@other.org' }),
+      raw({ teacher_id: 'other', nces_school_id: '000000000888', school_name: 'Own Deal School', last_session_date: '2026-11-10', email: 'x@other.org' }),
     ]);
     const r = await runLapseNudges({ now: WED }, f.deps);
     assert.strictEqual(r.ok, true);
-    assert.deepStrictEqual(f.rows.map((x) => [x.teacher_id, x.action]), [['oldest', 'drafted'], ['middle', 'drafted'], ['other', 'drafted']]);
-    assert.deepStrictEqual([r.cards, r.waitingSchoolLimit], [3, 1]);
-    assert.deepStrictEqual(f.reports, [':wave: 3 check-in drafts posted, 1 waiting: recent contact or weekly school limit']);
+    assert.deepStrictEqual(f.rows.map((x) => [x.teacher_id, x.action]), [['oldest', 'drafted'], ['middle', 'drafted'], ['newest', 'drafted'], ['other', 'drafted']]);
+    assert.deepStrictEqual([r.cards, r.waitingSchoolLimit], [4, 0]);
+    assert.deepStrictEqual(f.posts.map((p) => p.text), ['Check-ins at Bollinger Canyon Elementary', 'Check-ins at Own Deal School']);
+    assert.deepStrictEqual(f.cards.map((c) => c.thread), [f.posts[0].ts, f.posts[0].ts, f.posts[0].ts, f.posts[1].ts]);
+    assert.ok(allText(f.posts[0].blocks).includes('3 teachers stopped running sessions'));
+    assert.deepStrictEqual(f.reports, [':wave: 4 check-in drafts posted']);
   });
-  await check('run: a card already made at the school this week leaves room for one more', async () => {
+  await check('run: a school that already had its cards this week waits for next week', async () => {
     const f = fake([
       raw({ teacher_id: 'has_card', nudges: [nudge('first', 'drafted', '2026-12-08T16:00:00Z')] }),
       raw({ teacher_id: 'oldest', last_session_date: '2026-10-01', email: 'o@srvusd.net' }),
       raw({ teacher_id: 'middle', last_session_date: '2026-10-20', email: 'm@srvusd.net' }),
     ]);
     const r = await runLapseNudges({ now: WED }, f.deps);
-    assert.deepStrictEqual(f.rows.map((x) => x.teacher_id), ['oldest']);
-    assert.deepStrictEqual([r.cards, r.waitingSchoolLimit, r.leftAlone['card already waiting']], [1, 1, 1]);
+    assert.deepStrictEqual(f.rows.map((x) => x.teacher_id), []);
+    assert.deepStrictEqual([r.cards, r.waitingSchoolLimit, r.leftAlone['card already waiting']], [0, 2, 1]);
   });
 
   // ---- holdout ----
@@ -1011,7 +1028,7 @@ async function main() {
     assert.ok(prompts[1].messages[2].content.includes('no digits allowed'));
     assert.deepStrictEqual([out.source, out.situation, out.draftNote], ['template', 'check_in', TEMPLATE_FAILED_CHECKS]);
     assert.strictEqual(out.email!.body, buildEmail('first', melissa, TODAY, { senderName: 'Katie' }).body);
-    assert.deepStrictEqual(out.contextLines, ['Close has no opportunity on the school or district lead', 'No notes in the last 12 months']);
+    assert.deepStrictEqual(out.contextLines, ['No deal on the leads read']); // never "no notes": it can only say what it read
     // Fixed on the retry: the model's draft is used.
     let n = 0;
     const fixed = await draftCheckin(input(), async (p) => (++n === 1 ? 'oops' : goodModel(p)));
@@ -1022,7 +1039,7 @@ async function main() {
     let calls = 0;
     const out = await draftCheckin(input({ context: ctx }), async () => { calls++; throw new Error('529 overloaded'); });
     assert.deepStrictEqual([calls, out.source, out.draftNote], [1, 'template', TEMPLATE_API_ERROR]);
-    assert.deepStrictEqual(out.contextLines, ['Latest opportunity: "2026-27 license" (active, district lead), updated 2026-10-01', 'Latest note (2026-11-02): Call with champion: they love it, Wednesday flex days.']);
+    assert.deepStrictEqual(out.contextLines, ['Deal: "2026-27 license" (active, district lead), updated 2026-10-01', 'Latest note (2026-11-02, school lead): Call with champion: they love it, Wednesday flex days.']);
   });
   await check('prompt: facts with fuzzy phrases only, the style example verbatim, the Close context, the rules', () => {
     const ctx = { ...noCtx(), notes: [{ lead: 'school' as const, date: '2026-11-02T10:00:00Z', text: 'Champion says they run it on Wednesday flex days.' }] };
@@ -1070,7 +1087,12 @@ async function main() {
     const u = f.prompts[0].messages[0].content;
     assert.ok(u.includes('2026-27 district license') && u.includes('Wednesday flex days') && u.includes('Other teachers at the school: some are still running sessions'));
     const blocks = f.cards[0].blocks;
-    assert.deepStrictEqual(readCardExtras(blocks), { contextLines: ['Opportunity "2026-27 school license" is active', 'No notes about this teacher'] });
+    // The teacher card carries only the model's one-line reason; the facts are on the school post,
+    // written by code from what was read.
+    assert.deepStrictEqual(readCardExtras(blocks), { contextLines: ['Why a check-in (AI): Active deal, nothing in Close explains the stop'] });
+    const post = allText(f.posts[0].blocks);
+    for (const want of ['Read: school lead Bollinger Canyon Elementary and district lead San Ramon Valley Unified', 'Deal: \\"2026-27 district license\\" (active, district lead)', 'Latest note (2026-11-02, school lead): Champion: Bollinger runs PeerTeach']) assert.ok(post.includes(want), `${want}\n${post}`);
+    assert.strictEqual(f.cards[0].thread, f.posts[0].ts);
     assert.strictEqual(readCardEmail(blocks)!.body, goodBody('Melissa'));
     const all = allText(blocks);
     assert.ok(all.includes('What Close says') && all.includes('*Why:*') && !all.includes('Template draft'));
@@ -1117,7 +1139,7 @@ async function main() {
     const quiet = (ts: any[]) => ({ ok: true, latest_usage_date: '2026-12-08', teachers: ts.map((t) => ({ teacher_id: t.teacher_id, nces_school_id: t.nces_school_id, school_name: t.school_name, sessions_year: 7, sessions_window: 0, last_session_date: t.last_session_date })) });
     const f = fake(two, { ...closeCtx(), fetchHealth: async (q) => { f.healthQueries.push(q); return quiet(two); } });
     const r = await runLapseNudges({ now: WED }, f.deps);
-    assert.deepStrictEqual(f.healthQueries, [{ since: '2026-08-01', from: '2026-11-12', to: TODAY }]); // since the lapse cut-off
+    assert.deepStrictEqual(f.healthQueries, [{ since: '2026-08-01', from: '2026-11-12', to: TODAY, minPairs: 0 }]); // since the lapse cut-off, any session
     assert.deepStrictEqual([r.ok, r.cards, r.schoolCards, r.schoolStopped, f.prompts.length, f.cards.length], [true, 0, 1, 2, 0, 1]);
     const card = f.cards[0];
     assert.strictEqual(header(card.blocks), 'Whole school went quiet: Bollinger Canyon Elementary');
@@ -1256,7 +1278,7 @@ async function main() {
       assert.deepStrictEqual(f.rows.map((x) => x.teacher_id), order);
     }
   });
-  await check('concurrency keeps the school limit: a third teacher at a school waits only if two cards are really posted', async () => {
+  await check('a school\'s teachers are drafted together: one turning out known_reason does not hold back the others', async () => {
     process.env.LAPSE_NUDGE_MODE = 'live';
     const three = ['a', 'b', 'c'].map((id, i) => raw({ teacher_id: id, email: `${id}@srvusd.net`, last_session_date: `2026-10-0${i + 1}` }));
     // The longest lapsed turns out pilot_ended: the third still gets a card.
@@ -1264,9 +1286,143 @@ async function main() {
     const r = await runLapseNudges({ now: WED }, f.deps);
     assert.deepStrictEqual([r.cards, r.notDrafted, r.waitingSchoolLimit], [2, 1, 0]);
     assert.deepStrictEqual(f.rows.map((x) => [x.teacher_id, x.action]), [['a', 'skipped'], ['b', 'drafted'], ['c', 'drafted']]);
+    assert.deepStrictEqual(f.posts.length, 1);
     const g = fake(three);
     const r2 = await runLapseNudges({ now: WED }, g.deps);
-    assert.deepStrictEqual([r2.cards, r2.waitingSchoolLimit, g.prompts.length], [2, 1, 2]); // the third was never sent to the model
+    assert.deepStrictEqual([r2.cards, r2.waitingSchoolLimit, g.prompts.length, g.posts.length], [3, 0, 3, 1]);
+    // More than 8 due at once: the first 8 now, the rest next week.
+    const many = Array.from({ length: 10 }, (_, i) => raw({ teacher_id: `m${i}`, email: `m${i}@srvusd.net`, last_session_date: `2026-10-${String(i + 1).padStart(2, '0')}` }));
+    const h = fake(many);
+    const r3 = await runLapseNudges({ now: WED }, h.deps);
+    assert.deepStrictEqual([r3.cards, r3.waitingSchoolLimit, h.posts.length], [8, 2, 1]);
+  });
+
+  // ---- Katie's review of the first cards (2026-12-10) ----
+  await check('small sessions: a teacher with any session since the cut-off (even under 2 pairs) gets no card', async () => {
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const two = [raw(), raw({ teacher_id: '101', first_name: 'Jon', last_name: 'Park', email: 'jpark@srvusd.net' })];
+    const f = fake(two, { fetchHealth: async (q) => { f.healthQueries.push(q); const h = healthFrom(two); h.teachers[1].sessions_window = 1; return h; } });
+    const r = await runLapseNudges({ now: WED }, f.deps);
+    assert.deepStrictEqual([r.cards, r.smallSessions, f.rows.map((x) => x.teacher_id)], [1, 1, ['100']]);
+    assert.strictEqual(f.healthQueries[0].minPairs, 0);
+  });
+  await check('already on it: an open task or a recent/upcoming meeting on the school lead means no card, recorded with why', async () => {
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const cases: Array<[Partial<LapseNudgeDeps>, string]> = [
+      [{ leadOpenTasks: async (id) => (id === 'lead_bollinger' ? [{ leadId: id, date: '2027-01-06', text: 'Follow up with Bollinger after break' }] : []) }, 'open task in Close'],
+      [{ leadActivitiesSince: async (id) => (id === 'lead_bollinger' ? [{ leadId: id, kind: 'meeting' as const, date: '2027-01-12T17:00:00Z', subject: 'Bollinger spring kickoff', direction: '', from: '', to: [], text: '' }] : []) }, 'meeting on the calendar for 2027-01-12'],
+      [{ leadCallSummariesSince: async (id) => (id === 'lead_bollinger' ? [{ leadId: id, date: '2026-12-01T17:00:00Z', title: 'Fathom Call', text: 'Talked through which teachers are still using it.' }] : []) }, 'call with the school on 2026-12-01'],
+      // A district call names this teacher.
+      [{ leadCallSummariesSince: async (id) => (id === 'lead_district' ? [{ leadId: id, date: '2026-11-20T17:00:00Z', title: 'Fathom Call', text: 'Melissa Wright is on leave until February.' }] : []) }, 'call with the school on 2026-11-20'],
+    ];
+    for (const [over, why] of cases) {
+      const f = fake([raw()], over);
+      const r = await runLapseNudges({ now: WED }, f.deps);
+      assert.deepStrictEqual([r.cards, r.notDrafted, f.prompts.length, f.posts.length], [0, 1, 0, 0], why);
+      assert.ok(f.rows[0].action === 'skipped' && f.rows[0].note!.startsWith('known_reason: Katie is already on it: ') && f.rows[0].note!.includes(why), f.rows[0].note);
+    }
+    // A district call that doesn't name the teacher is context, not a stop; neither is an old one.
+    for (const over of [
+      { leadCallSummariesSince: async (id: string) => (id === 'lead_district' ? [{ leadId: id, date: '2026-12-01T17:00:00Z', title: 'Fathom Call', text: 'District-wide check-in on eleven schools.' }] : []) },
+      { leadCallSummariesSince: async (id: string) => (id === 'lead_bollinger' ? [{ leadId: id, date: '2026-10-01T17:00:00Z', title: 'Fathom Call', text: 'Kickoff call, long ago.' }] : []) },
+    ]) {
+      const f = fake([raw()], over);
+      const r = await runLapseNudges({ now: WED }, f.deps);
+      assert.deepStrictEqual([r.cards, f.prompts.length], [1, 1]);
+      assert.ok(f.prompts[0].messages[0].content.includes('call summary on the'), 'the call went into the prompt');
+    }
+  });
+  await check('Close contacts: a coach / TOSA / principal title means no card; the name Close uses goes in the email', async () => {
+    process.env.LAPSE_NUDGE_MODE = 'live';
+    const coach = fake([raw()], { leadContacts: async (id) => (id === 'lead_bollinger' ? [{ leadId: id, name: 'Melissa Wright', title: 'Math Coach', emails: ['mwright@srvusd.net'] }] : []) });
+    const r = await runLapseNudges({ now: WED }, coach.deps);
+    assert.deepStrictEqual([r.cards, coach.prompts.length], [0, 0]);
+    assert.ok(coach.rows[0].note!.includes('not a classroom teacher in Close (Math Coach)'), coach.rows[0].note);
+    for (const title of ['TOSA', 'Assistant Principal', 'Director of Curriculum', 'Instructional coach']) assert.ok(notClassroomTeacher(title), title);
+    for (const title of ['', '6th Grade Math Teacher', 'Teacher', 'Math dept chair']) assert.ok(!notClassroomTeacher(title), title);
+
+    const mike = fake([raw({ first_name: 'Glen', last_name: 'Charlton', email: 'gcharlton@np3.org' })], { leadContacts: async (id) => (id === 'lead_bollinger' ? [{ leadId: id, name: 'Mike Charlton', title: '7th grade science', emails: ['gcharlton@np3.org'] }] : []) });
+    const r2 = await runLapseNudges({ now: WED }, mike.deps);
+    assert.strictEqual(r2.cards, 1);
+    assert.ok(mike.prompts[0].messages[0].content.includes('Teacher first name: Mike'));
+    assert.ok(readCardEmail(mike.cards[0].blocks)!.body.startsWith('Hi Mike,'));
+    assert.ok(allText(mike.cards[0].blocks).includes('Mike Charlton') && allText(mike.cards[0].blocks).includes('Goes by Mike in Close (the account says Glen)'));
+    assert.strictEqual(closeFirstName('Dr. Smith'), '');
+    assert.strictEqual(closeFirstName('  Ana  Ruiz '), 'Ana');
+  });
+  await check('alreadyOnIt / codeContextLines: facts from what was read, upcoming meeting and tasks shown, nothing about what is missing', () => {
+    const t = { email: 'mwright@srvusd.net', firstName: 'Melissa', lastName: 'Wright' };
+    const ctx: CheckinContext = { ...noCtx(), leadsRead: ['school lead Bollinger', 'district lead SRVUSD'],
+      activities: [
+        { lead: 'district', kind: 'call', date: '2026-12-01T00:00:00Z', subject: 'Fathom Call', direction: '', from: '', to: [], text: 'View Recording: https://x\nShelene wants a spring relaunch.' },
+        { lead: 'district', kind: 'meeting', date: '2027-02-09T18:00:00Z', subject: 'LVJUSD renewal', direction: '', from: '', to: ['shelene@lvjusd.org'], text: '' },
+      ],
+      tasks: [{ lead: 'district', date: '2027-01-05', text: 'Send spring plan' }] };
+    assert.strictEqual(alreadyOnIt(ctx, t, TODAY), null); // district-level only, nothing names her
+    assert.deepStrictEqual(codeContextLines(ctx, TODAY), [
+      'Read: school lead Bollinger and district lead SRVUSD',
+      'No deal on the leads read',
+      'Latest call summary (2026-12-01, district lead): Shelene wants a spring relaunch.',
+      'Upcoming meeting 2027-02-09 (district lead): LVJUSD renewal',
+    ]);
+    assert.ok(alreadyOnIt({ ...ctx, activities: [{ ...ctx.activities[1], to: ['mwright@srvusd.net'] }] }, t, TODAY)!.startsWith('meeting on the calendar for 2027-02-09'));
+    const p = buildPrompt(input({ context: ctx })).messages[0].content;
+    assert.ok(p.includes('call summary on the district lead') && p.includes('spring relaunch') && p.includes('OPEN TASKS:') && p.includes('Send spring plan'), p);
+    assert.ok(buildPrompt(input()).system.includes('Never say that Close has no notes'));
+  });
+  await check('click, live: Approve when the teacher has run a session since: nothing sent, "Back in action", skipped resumed', async () => {
+    const asked: any[] = [];
+    const f = clickFake({ sessionAfter: async (...a) => { asked.push(a.slice(0, 3)); return '2026-12-03'; } });
+    const c = click(ACTION.approve);
+    await handleLapseNudgeAction(c.action, c.payload, f.deps, 'live', NOON);
+    assert.deepStrictEqual(asked, [['100', '063513007356', '2026-10-28']]);
+    assert.deepStrictEqual(f.created, []);
+    assert.deepStrictEqual(f.rows.map((r) => [r.action, r.note]), [['skipped', 'resumed:2026-12-03']]);
+    assert.ok(allText(lastCard(f).blocks).includes('Back in action') && !cardIsOpen(lastCard(f).blocks));
+    // The feed can't be read: the email still goes.
+    const g = clickFake({ sessionAfter: async () => null });
+    await handleLapseNudgeAction(c.action, c.payload, g.deps, 'live', NOON);
+    assert.deepStrictEqual(g.rows.map((r) => r.action), ['sent']);
+  });
+  await check('click: Edit on a card in a thread reads it back from the thread', async () => {
+    const reads: any[] = [];
+    const f = clickFake({ messageBlocks: async (...a) => { reads.push(a); return f.current; } });
+    const c = click(ACTION.edit);
+    (c.payload.message as any).thread_ts = '1796830000.000100';
+    await handleLapseNudgeAction(c.action, c.payload, f.deps, 'live', NOON);
+    const view = f.modals[0].view;
+    await applyLapseNudgeEdit({ type: 'view_submission', user: { id: 'U2', name: 'katie' }, view: { callback_id: view.callback_id, private_metadata: view.private_metadata, state: { values: { subject: { value: { value: SUBJECT } }, body: { value: { value: 'Hi Melissa,\n\nEdited.\n\nKatie' } } } } } }, f.deps, 'live');
+    assert.deepStrictEqual(reads, [['C_HEALTH', CARD_TS, '1796830000.000100']]);
+    assert.strictEqual(f.messageUpdates.length, 1);
+  });
+  await check('nightly card refresh: open cards whose teacher ran a session since become "Back in action"; others untouched', async () => {
+    const other: CardData = { ...CARD, t: '200', to: 'b@srvusd.net' };
+    const decided = doneBlocks(':next_track_button: *Skipped*', { ...CARD, t: '300' });
+    const msgs = [
+      { ts: '1796000000.000100', blocks: schoolPostBlocks({ school: 'Bollinger', leadUrl: 'u', teachers: ['Melissa Wright', 'B'], contextLines: [], mode: 'live' }) },
+      { ts: '1796000001.000100', threadTs: '1796000000.000100', blocks: liveCard() },
+      { ts: '1796000002.000100', threadTs: '1796000000.000100', blocks: cardBlocks(other, EMAIL, { mode: 'live', sender: 'Katie', leadUrl: 'u' }) },
+      { ts: '1796000003.000100', blocks: decided },
+    ];
+    const run = async (dryRun: boolean) => {
+      const out = { updates: [] as any[], rows: [] as NudgeRecord[], queries: [] as any[] };
+      const res = await refreshCheckinCards(TODAY, { dryRun }, {
+        messages: async () => msgs,
+        fetchHealth: async (q) => { out.queries.push(q); return { ok: true, teachers: [{ teacher_id: '100', nces_school_id: '63513007356', last_session_date: '2026-12-03' }, { teacher_id: '200', nces_school_id: '063513007356', last_session_date: '2026-10-28' }] }; },
+        updateCard: async (ts, text, blocks) => { out.updates.push({ ts, text, blocks }); },
+        recordNudge: async (r) => { out.rows.push(r); },
+      });
+      return { res, ...out };
+    };
+    const live = await run(false);
+    assert.deepStrictEqual(live.res, { open: 2, resumed: 1, failed: 0 });
+    assert.deepStrictEqual(live.queries, [{ since: '2026-08-01', from: '2026-10-29', to: TODAY, minPairs: 0 }]);
+    assert.deepStrictEqual(live.updates.map((u) => [u.ts, u.text]), [['1796000001.000100', 'Back in action']]);
+    assert.ok(allText(live.updates[0].blocks).includes('ran a session on 2026-12-03'));
+    assert.deepStrictEqual(live.rows.map((r) => [r.teacher_id, r.action, r.note, r.slack_ts]), [['100', 'skipped', 'resumed:2026-12-03', '1796000001.000100']]);
+    const dry = await run(true);
+    assert.deepStrictEqual([dry.res.resumed, dry.updates.length, dry.rows.length], [1, 0, 0]);
+    assert.strictEqual(openCardData(decided), null);
   });
 
   // ---- shared with the health job ----

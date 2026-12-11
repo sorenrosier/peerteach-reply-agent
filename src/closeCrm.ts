@@ -104,6 +104,7 @@ export interface CloseLeadRow {
   name: string;
   displayName: string;
   dateCreated: string;
+  statusLabel?: string;
   custom: Record<string, any>; // custom field id -> value
 }
 
@@ -111,12 +112,12 @@ export interface CloseLeadRow {
 // fields. For jobs that match many leads in memory instead of running one search per record.
 // Throws rather than return a partial list, so a caller never mistakes a cut-off for "no lead".
 export async function listLeads(query: string, customFieldIdList: string[]): Promise<CloseLeadRow[]> {
-  const _fields = ['id', 'name', 'display_name', 'date_created', ...customFieldIdList.map((id) => `custom.${id}`)].join(',');
+  const _fields = ['id', 'name', 'display_name', 'date_created', 'status_label', ...customFieldIdList.map((id) => `custom.${id}`)].join(',');
   const out: CloseLeadRow[] = [];
   for (let page = 0; page < 300; page++) {
     const res = await close().get('lead/', { params: { query, _fields, _limit: 100, _skip: out.length } });
     const rows: any[] = res.data.data ?? [];
-    for (const d of rows) out.push({ id: d.id, name: d.name ?? '', displayName: d.display_name ?? '', dateCreated: d.date_created ?? '', custom: toLead(d).custom });
+    for (const d of rows) out.push({ id: d.id, name: d.name ?? '', displayName: d.display_name ?? '', dateCreated: d.date_created ?? '', statusLabel: d.status_label ?? '', custom: toLead(d).custom });
     if (!res.data.has_more || !rows.length) return out;
   }
   throw new Error(`listLeads: more than ${out.length} leads match ${query}`);
@@ -241,12 +242,46 @@ export async function listLeadActivitiesSince(leadId: string, sinceIso: string):
     }
     if (!res.data.has_more || !rows.length) break;
   }
-  const res = await close().get('activity/meeting/', { params: { lead_id: leadId, date_created__gt: sinceIso, _limit: 100 } });
+  // Meetings by when they happen, not when they were booked, so one booked weeks ago for next month
+  // (a check-in call on the calendar) is included. Newest first, so the future ones come first.
+  const res = await close().get('activity/meeting/', { params: { lead_id: leadId, _limit: 100 } });
   for (const m of (res.data.data ?? []) as any[]) {
+    const when = String(m.starts_at ?? m.date_created ?? '');
+    if (!when || Date.parse(when) <= Date.parse(sinceIso)) continue;
     const note = String(m.note ?? '') || stripHtml(String(m.user_note_html ?? ''));
-    out.push({ leadId, kind: 'meeting', date: String(m.starts_at ?? m.date_created ?? ''), subject: String(m.title ?? ''), direction: '', from: '', to: addressesIn(m.attendees), text: note.slice(0, 2000) });
+    out.push({ leadId, kind: 'meeting', date: when, subject: String(m.title ?? ''), direction: '', from: '', to: addressesIn(m.attendees), text: note.slice(0, 2000) });
   }
   return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+// Custom activities on a lead after `sinceIso`, newest first (up to 100): in practice the Fathom
+// call summaries, where most of what Katie learns on calls is written down (2026-12-10). Close
+// returns their fields as "custom.cf_..."; every text value of some length is kept.
+export interface CloseCallSummaryRow { leadId: string; date: string; title: string; text: string }
+export async function listLeadCallSummariesSince(leadId: string, sinceIso: string): Promise<CloseCallSummaryRow[]> {
+  const res = await close().get('activity/custom/', { params: { lead_id: leadId, date_created__gt: sinceIso, _limit: 100 } });
+  const out: CloseCallSummaryRow[] = [];
+  for (const a of (res.data.data ?? []) as any[]) {
+    const texts = Object.entries(a ?? {}).filter(([k, v]) => k.startsWith('custom.') && typeof v === 'string' && v.trim().length >= 40).map(([, v]) => String(v).trim());
+    if (!texts.length) continue;
+    out.push({ leadId, date: String(a.activity_at ?? a.date_created ?? ''), title: String(a.custom_activity_type_name ?? a._type ?? 'call summary'), text: texts.join('\n\n').slice(0, 6000) });
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+// Open (not completed) tasks on a lead: "follow up in the new year" means someone is on it.
+export interface CloseTaskRow { leadId: string; date: string; text: string }
+export async function listLeadOpenTasks(leadId: string): Promise<CloseTaskRow[]> {
+  const res = await close().get('task/', { params: { lead_id: leadId, is_complete: false, _fields: 'lead_id,text,date,due_date,date_created', _limit: 100 } });
+  return ((res.data.data ?? []) as any[]).map((t) => ({ leadId, date: String(t.date ?? t.due_date ?? t.date_created ?? ''), text: String(t.text ?? '') }));
+}
+
+// The contacts on a lead with their titles and addresses, so a check-in uses the name a teacher
+// goes by in Close ("Mike", not "Glen") and skips coaches and administrators.
+export interface CloseContactRow { leadId: string; name: string; title: string; emails: string[] }
+export async function listLeadContacts(leadId: string): Promise<CloseContactRow[]> {
+  const res = await close().get('contact/', { params: { lead_id: leadId, _fields: 'lead_id,name,title,emails', _limit: 200 } });
+  return ((res.data.data ?? []) as any[]).map((c) => ({ leadId, name: String(c.name ?? '').trim(), title: String(c.title ?? '').trim(), emails: addressesIn(c.emails) }));
 }
 
 // The Close user with this email (the user list is read once per invocation), or null.

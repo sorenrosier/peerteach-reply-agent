@@ -62,7 +62,9 @@ const RUN_BUDGET_MS = 90_000;
 
 export const isLive = () => envOptional('USAGE_HEALTH_MODE') === 'live';
 
-export interface UsageQuery { since: string; from: string; to: string }
+// minPairs: the smallest session that counts (default 2, a real session). The check-in job asks with
+// 0 to see any session at all, however small (Katie, 2026-12-10).
+export interface UsageQuery { since: string; from: string; to: string; minPairs?: number }
 
 // Everything that touches the network, so scripts/checkUsageHealth.ts can run the job on fakes.
 export interface UsageHealthDeps {
@@ -83,7 +85,7 @@ export async function fetchUsage(q: UsageQuery): Promise<any> {
   if (!secret) throw new Error('PEERTEACH_USAGE_SECRET is not set');
   const res = await axios.get(envOptional('SALES_OPS_HEALTH_URL') || `${salesOpsBase()}/api/public/peerteach/health`, {
     headers: { 'x-peerteach-usage-secret': secret },
-    params: { ...q, min_pairs: MIN_PAIRS },
+    params: { since: q.since, from: q.from, to: q.to, min_pairs: q.minPairs ?? MIN_PAIRS },
     timeout: 30000,
   });
   return res.data;
@@ -133,7 +135,7 @@ export function toHealthLead(row: CloseLeadRow, ids: Map<string, string>): Healt
   };
   const current: Record<string, string> = {};
   for (const f of ALL_FIELDS) current[f] = val(f);
-  return { id: row.id, name: row.name || '', dateCreated: row.dateCreated || '', schoolNces: val('School NCES'), districtNces: val('District NCES'), current };
+  return { id: row.id, name: row.name || '', dateCreated: row.dateCreated || '', schoolNces: val('School NCES'), districtNces: val('District NCES'), status: row.statusLabel || '', current };
 }
 
 // Never throws: a failure is logged, posted to Slack and returned as { ok: false }.

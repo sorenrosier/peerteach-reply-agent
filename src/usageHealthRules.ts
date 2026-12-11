@@ -218,6 +218,7 @@ export interface HealthLead {
   dateCreated: string;
   schoolNces: string;
   districtNces: string;
+  status?: string; // the lead's status label, e.g. "Do Not Contact"
   current: Record<string, string>;
 }
 

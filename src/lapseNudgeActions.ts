@@ -1,8 +1,10 @@
 import { CloseEmailRow, CloseUser, closeErrorText, closeLeadUrl, createLeadEmail, findUserByEmail, listLeadEmailsSince } from './closeCrm';
+import { fetchUsage, teachersOf } from './usageHealth';
+import { addDays, isDate, normNces, pacificDate, schoolYearStart } from './usageHealthRules';
 import { fetchMessageBlocks, notifyClickerViaResponseUrl, openModal, postEphemeral, postInfoNote, updateMessage, updateViaResponseUrl } from './slack';
 import { stateTimeZone } from './teacherNudges';
 import { NudgeRecord, nudgeMode, recordNudge, senderEmail, senderLabel, senderName } from './lapseNudges';
-import { ACTION, ACTION_PREFIX, CardData, CardExtras, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, asksSkipReason, cardBlocks, cardIsOpen, cardWasEdited, contactedSince, doneBlocks, editModal, editedNote, outsideSendHours, parseCardData, parseSchoolCardData, readCardEmail, readCardExtras, readEditModal, skipReasonBlocks, skipReasonFromAction, stateFromNces } from './lapseNudgeRules';
+import { ACTION, ACTION_PREFIX, CardData, CardExtras, EDIT_MODAL, NudgeAction, NudgeEmail, NudgeMode, asksSkipReason, cardBlocks, cardIsOpen, cardWasEdited, contactedSince, doneBlocks, editModal, editedNote, outsideSendHours, parseCardData, parseSchoolCardData, readCardEmail, readCardExtras, readEditModal, resumedBlocks, skipReasonBlocks, skipReasonFromAction, stateFromNces } from './lapseNudgeRules';
 import { SlackActionPayload } from './types';
 
 // What happens when someone clicks a button on a check-in card (src/lapseNudges.ts posts them).
@@ -27,13 +29,30 @@ export interface NudgeActionDeps {
   tellClicker(responseUrl: string, text: string): Promise<void>; // only they see it; the card is untouched
   openModal(triggerId: string, view: any): Promise<void>;
   updateMessage(channel: string, ts: string, text: string, blocks: any[]): Promise<void>;
-  messageBlocks(channel: string, ts: string): Promise<any[] | null>; // the card as it is now; null if unreadable
+  messageBlocks(channel: string, ts: string, threadTs?: string): Promise<any[] | null>; // the card as it is now; null if unreadable
+  // The teacher's newest session (any size) after `after`, '' when there is none, null when the
+  // feed could not be read. Approve asks before sending (Katie, 2026-12-10).
+  sessionAfter(teacherId: string, ncesSchoolId: string, after: string, now: Date): Promise<string | null>;
   tellUser(channel: string, userId: string, text: string): Promise<void>; // only they see it
   postNote(text: string): Promise<void>; // the main channel
 }
 
+// Any session by this teacher at this school after `after`: the health feed with min_pairs 0.
+export async function sessionAfterFromFeed(teacherId: string, ncesSchoolId: string, after: string, now: Date): Promise<string | null> {
+  try {
+    const today = pacificDate(now);
+    const rows = teachersOf(await fetchUsage({ since: schoolYearStart(today), from: addDays(after, 1), to: today, minPairs: 0 })) as any[];
+    const row = rows.find((r) => r && String(r.teacher_id) === teacherId && normNces(r.nces_school_id) === normNces(ncesSchoolId));
+    const last = row && isDate(row.last_session_date) ? String(row.last_session_date).slice(0, 10) : '';
+    return last > after ? last : '';
+  } catch (err) {
+    console.warn(`[lapseNudges] could not check teacher ${teacherId}'s recent sessions:`, closeErrorText(err));
+    return null;
+  }
+}
+
 const realDeps: NudgeActionDeps = {
-  recordNudge, leadEmailsSince: listLeadEmailsSince, findSender: findUserByEmail, createEmail: createLeadEmail,
+  recordNudge, leadEmailsSince: listLeadEmailsSince, findSender: findUserByEmail, createEmail: createLeadEmail, sessionAfter: sessionAfterFromFeed,
   updateCard: updateViaResponseUrl, tellClicker: notifyClickerViaResponseUrl, openModal, updateMessage, messageBlocks: fetchMessageBlocks, tellUser: postEphemeral,
   postNote: (text) => postInfoNote(text),
 };
@@ -115,7 +134,8 @@ export async function handleLapseNudgeAction(
     case ACTION.edit: {
       const email = readCardEmail(payload.message?.blocks);
       if (mode === 'preview' || !email || !payload.trigger_id) { await deps.tellClicker(url, mode === 'preview' ? ':eyes: Preview only: sending is switched off.' : ':warning: Could not open the editor for this card.'); return; }
-      await deps.openModal(payload.trigger_id, editModal(d, email, { channel: payload.channel?.id || '', ts }));
+      const threadTs = (payload.message as any)?.thread_ts as string | undefined;
+      await deps.openModal(payload.trigger_id, editModal(d, email, { channel: payload.channel?.id || '', ts, ...(threadTs && threadTs !== ts ? { threadTs } : {}) }));
       return;
     }
 
@@ -131,7 +151,7 @@ export async function handleLapseNudgeAction(
       if (sending.has(key)) { await deps.tellClicker(url, ':information_source: This check-in is already being sent. This click was ignored.'); return; }
       sending.add(key);
       try {
-        await approve(d, email, { url, ts, who, mode, extras: readCardExtras(payload.message?.blocks), edited: cardWasEdited(d, payload.message?.blocks) }, deps, row, tryRecord);
+        await approve(d, email, { url, ts, who, mode, now, extras: readCardExtras(payload.message?.blocks), edited: cardWasEdited(d, payload.message?.blocks) }, deps, row, tryRecord);
       } finally {
         sending.delete(key);
       }
@@ -146,7 +166,7 @@ export async function handleLapseNudgeAction(
 async function approve(
   d: CardData,
   email: NudgeEmail,
-  c: { url: string; ts: string; who: string; mode: NudgeMode; extras: CardExtras; edited: boolean },
+  c: { url: string; ts: string; who: string; mode: NudgeMode; now: Date; extras: CardExtras; edited: boolean },
   deps: NudgeActionDeps,
   row: (act: NudgeAction, note?: string) => NudgeRecord,
   tryRecord: (r: NudgeRecord) => Promise<boolean>,
@@ -164,6 +184,15 @@ async function approve(
     }
   } catch (err) {
     await deps.tellClicker(c.url, `:warning: ${nothing}: could not check Close for an earlier one (\`${closeErrorText(err).slice(0, 200)}\`). Try again in a minute.`);
+    return;
+  }
+  // Started again since the card was made (any session, however small): nothing to send. If the
+  // feed can't be read the email still goes: a stale card is rarer than a broken feed.
+  const resumed = await deps.sessionAfter(d.t, d.s, d.l, c.now);
+  if (resumed) {
+    console.log(`[lapseNudges] Approve stopped for teacher ${d.t}: a session on ${resumed}`);
+    await tryRecord(row('skipped', `resumed:${resumed}`));
+    await deps.updateCard(c.url, 'Back in action', resumedBlocks(d, resumed));
     return;
   }
   await deps.updateCard(c.url, 'Working on it', doneBlocks(`:hourglass_flowing_sand: ${draft ? 'Saving a draft' : 'Sending'}… (approved by ${c.who})`, d, email));
@@ -207,7 +236,7 @@ export async function applyLapseNudgeEdit(payload: any, deps: NudgeActionDeps = 
   if (!edit) return;
   // Someone may have approved or skipped the card while this window was open. Look at the card
   // as it is now: unless it still has its buttons it is left exactly as it is.
-  const current = await deps.messageBlocks(edit.channel, edit.ts);
+  const current = await deps.messageBlocks(edit.channel, edit.ts, edit.threadTs);
   if (!current || !cardIsOpen(current)) {
     console.warn(`[lapseNudges] edit not applied for teacher ${edit.d.t}: ${current ? 'the card was already dealt with' : 'the card could not be read'}`);
     if (payload?.user?.id) {
