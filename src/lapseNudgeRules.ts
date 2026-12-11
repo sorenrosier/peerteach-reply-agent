@@ -6,7 +6,7 @@
 // - Lapsed: 3+ sessions this school year and none in the last 21 days, stretched by a week for
 //   each holiday week those days touch (the same holiday weeks as the usage health job).
 // - At most two emails per lapse (a first, and a second 21 days later if they haven't replied),
-//   two per teacher per semester, and two new cards per school per week.
+//   two per teacher per semester, and one round of cards per school per week (2026-12-10).
 // - Every email is a card in Slack that a person approves. Nothing sends on its own.
 // - The nudge log in the Sales Ops app is the only memory: one row per thing that happened.
 
@@ -18,7 +18,10 @@ export const MIN_PAIRS = 2; // a real session has at least two pairs
 export const SECOND_AFTER_DAYS = 21;
 export const WAITING_CARD_DAYS = 14; // an unanswered card older than this may be posted again
 export const RECENT_CONTACT_DAYS = 14;
-export const SCHOOL_CARDS_PER_WEEK = 2;
+// One round of cards per school per week, all of its due teachers together under one post (Katie,
+// 2026-12-10: "all identified teachers from the same site listed under one notification").
+export const SCHOOL_POSTS_PER_WEEK = 1;
+export const TEACHERS_PER_SCHOOL_POST = 8;
 export const SENT_PER_SEMESTER = 2;
 export const SUBJECT = 'Checking in on PeerTeach';
 // Written on new `previewed` rows. Only a preview row with this note holds a teacher back, so a
@@ -410,7 +413,7 @@ export interface CardOptions {
 // Approve keeps it.
 export interface CardExtras { contextLines: string[]; draftNote?: string }
 
-const contextBlock = (lines: string[]) => ({ type: 'section', block_id: CONTEXT_BLOCK, text: { type: 'mrkdwn', text: `${CONTEXT_TITLE}\n${lines.slice(0, 3).map((l) => `• ${esc(l.slice(0, 300))}`).join('\n')}` } });
+const contextBlock = (lines: string[]) => ({ type: 'section', block_id: CONTEXT_BLOCK, text: { type: 'mrkdwn', text: `${CONTEXT_TITLE}\n${lines.slice(0, 4).map((l) => `• ${esc(l.slice(0, 300))}`).join('\n')}` } });
 
 export function cardBlocks(d: CardData, email: NudgeEmail, o: CardOptions): any[] {
   const value = JSON.stringify(d);
@@ -480,6 +483,24 @@ export function doneBlocks(headline: string, d: CardData, email?: NudgeEmail): a
   ];
 }
 
+// A card whose teacher ran a session after it was posted (any size of session): nothing to send.
+export function resumedBlocks(d: CardData, lastSession: string): any[] {
+  return doneBlocks(`:arrow_forward: *Back in action:* ran a session on ${lastSession}, after this card was made. Nothing was sent.`, d);
+}
+
+// ---- one post per school; its teachers' cards go in the thread (2026-12-10) ----
+
+export function schoolPostBlocks(c: { school: string; leadUrl: string; teachers: string[]; contextLines: string[]; mode: NudgeMode }): any[] {
+  const n = c.teachers.length;
+  const names = c.teachers.slice(0, 20).map(esc).join(', ');
+  return [
+    { type: 'header', text: { type: 'plain_text', text: `Check-ins at ${c.school}`.slice(0, 150), emoji: true } },
+    { type: 'section', text: { type: 'mrkdwn', text: `*${n} teacher${n === 1 ? '' : 's'} stopped running sessions:* ${names}\n${n === 1 ? 'The draft is' : 'Each draft is'} in the thread below, with its own Approve and Skip. <${c.leadUrl}|Open the school in Close>` } },
+    ...(c.contextLines.length ? [{ type: 'section', text: { type: 'mrkdwn', text: `${CONTEXT_TITLE}\n${c.contextLines.slice(0, 4).map((l) => `• ${esc(l.slice(0, 300))}`).join('\n')}` } }] : []),
+    ...(c.mode === 'preview' ? [{ type: 'context', elements: [{ type: 'mrkdwn', text: ':eyes: Preview only: sending is switched off' }] }] : []),
+  ];
+}
+
 // ---- why a card was skipped (optional, one click) ----
 //
 // After Skip, the card offers these. A click records a second `skipped` row with the note
@@ -546,11 +567,11 @@ export function parseSchoolCardData(value: unknown): SchoolCardData | null {
   }
 }
 
-export function editModal(d: CardData, email: NudgeEmail, where: { channel: string; ts: string }): any {
+export function editModal(d: CardData, email: NudgeEmail, where: { channel: string; ts: string; threadTs?: string }): any {
   return {
     type: 'modal',
     callback_id: EDIT_MODAL,
-    private_metadata: JSON.stringify({ channel: where.channel, ts: where.ts, d }),
+    private_metadata: JSON.stringify({ channel: where.channel, ts: where.ts, ...(where.threadTs ? { th: where.threadTs } : {}), d }),
     title: { type: 'plain_text', text: 'Edit the check-in' },
     submit: { type: 'plain_text', text: 'Save' },
     close: { type: 'plain_text', text: 'Cancel' },
@@ -563,14 +584,14 @@ export function editModal(d: CardData, email: NudgeEmail, where: { channel: stri
 }
 
 // What a submitted edit modal holds, or null when it isn't one of ours.
-export function readEditModal(view: any): { channel: string; ts: string; d: CardData; email: NudgeEmail } | null {
+export function readEditModal(view: any): { channel: string; ts: string; threadTs?: string; d: CardData; email: NudgeEmail } | null {
   try {
     const meta = JSON.parse(String(view?.private_metadata ?? ''));
     const d = parseCardData(JSON.stringify(meta.d));
     const subject = String(view?.state?.values?.subject?.value?.value ?? '').trim();
     const body = String(view?.state?.values?.body?.value?.value ?? '').trim();
     if (!d || !text(meta.channel) || !text(meta.ts)) return null;
-    return { channel: String(meta.channel), ts: String(meta.ts), d, email: { subject, body } };
+    return { channel: String(meta.channel), ts: String(meta.ts), ...(text(meta.th) ? { threadTs: String(meta.th) } : {}), d, email: { subject, body } };
   } catch {
     return null;
   }
@@ -595,4 +616,18 @@ export function summaryLine(r: { mode: NudgeMode; cards: number; heldOut: number
   const shown = lines.slice(0, MAX_SUMMARY_LINES);
   const more = lines.length > shown.length ? [`…and ${lines.length - shown.length} more (see the function logs)`] : [];
   return [head, ...shown.map((l) => `• ${l}`), ...more].join('\n');
+}
+
+// The teacher card data on an open check-in card (one with its Approve / Edit / Skip buttons),
+// or null: whole-school cards and decided cards have none.
+export function openCardData(blocks: unknown): CardData | null {
+  if (!cardIsOpen(blocks)) return null;
+  for (const b of (Array.isArray(blocks) ? blocks : []) as any[]) {
+    if (b?.block_id !== ACTIONS_BLOCK) continue;
+    for (const e of b.elements ?? []) {
+      const d = parseCardData(e?.value);
+      if (d) return d;
+    }
+  }
+  return null;
 }

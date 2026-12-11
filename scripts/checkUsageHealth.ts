@@ -350,8 +350,11 @@ async function main() {
   });
   await check('digest: section membership (an On track school can be slowing down; new, top 3, never)', () => {
     const s = digestSections({
-      today: TODAY, leads: [], opportunities: [],
+      // Stopped and Slowing list customers only: 1 and 3 have deals; 11 stopped without one.
+      today: TODAY, leads: [lead({ id: 'l1', name: 'One', schoolNces: '1' }), lead({ id: 'l3', name: 'Three', schoolNces: '3' }), lead({ id: 'l11', name: 'Eleven', schoolNces: '11' })],
+      opportunities: [opp('l1', 'Pilot Launched', '2026-11-01'), opp('l3', 'Pilot Launched', '2026-11-01')],
       schools: schoolMap(
+        sch('11', { sessionsWindow: 0, sessionsYear: 4 }), // Stalled, no deal -> counted, not listed
         sch('1', { sessionsWindow: 0, sessionsYear: 3 }), // Stalled -> stopped
         sch('2', { sessionsWindow: 0, sessionsYear: 2 }), // Silent -> never
         sch('3', { sessionsWindow: 30, sessionsYear: 210, maxTeacherSessionsWindow: 10, activeTeachers: 5, teachersEver: 8 }), // On track, 6 vs 20 a week
@@ -366,6 +369,7 @@ async function main() {
     });
     const keys = (l: Array<{ usage: SchoolUsage }>) => l.map((d) => d.usage.key);
     assert.deepStrictEqual(keys(s.stopped), ['1']);
+    assert.strictEqual(s.notCustomers, 1);
     assert.deepStrictEqual(keys(s.never), ['2']);
     assert.deepStrictEqual(keys(s.slowing), ['3']);
     assert.strictEqual(s.slowing[0].label, 'On track');
@@ -402,7 +406,7 @@ async function main() {
       opportunities: [opp('l2', 'Negotiating', '2026-11-01'), opp('l3', 'pilot launched', '2026-11-01'), opp('l4', 'Proposal', '2026-11-01')],
       schools: schoolMap(sch('1', { sessionsYear: 50 }), sch('2', { sessionsYear: 10 }), sch('3', { sessionsYear: 5 }), sch('4', { sessionsYear: 20 })),
     });
-    assert.deepStrictEqual(s.stopped.map((d) => d.usage.key), ['3', '4', '2', '1']);
+    assert.deepStrictEqual(s.stopped.map((d) => d.usage.key), ['3', '4', '2']); // 1 has no deal: not listed
   });
   await check('digest: the whole text (lines, links, no-lead note, district, new, footer)', () => {
     const leads = [
@@ -435,7 +439,6 @@ async function main() {
       '*Stopped:* a real start, then nothing for 5+ weeks',
       '• *Scott Valley Junior High*: 11 sessions, none since Oct 14. 1 teacher. Pilot: kickoff completed. <https://app.close.com/lead/l1/|Open in Close>',
       '• *Coronado El* (Amarillo ISD): 5 sessions, none since Sep 22. 2 teachers. Pilot Launched. <https://app.close.com/lead/l2/|Open in Close>',
-      '• *Mayville Middle High*: 7 sessions, none since Oct 23. 1 teacher. (no Close lead)',
       '',
       '*Slowing down:* well below their own usual pace',
       '• *Los Tules Middle*: under 1 a week, was about 6. 2 of 2 teachers active. Pilot Successful, Awaiting Budget. <https://app.close.com/lead/l4/|Open in Close>',
@@ -448,6 +451,8 @@ async function main() {
       '• 4 schools on track overall.',
       '',
       '*Never got going* (1 or 2 sessions): Tradewind El and Upton Middle.',
+      '',
+      '1 school without an active deal also stopped or slowed down; not listed.',
       '',
       'Not in Close yet: Northeast Middle. Create a lead so they show up here.',
     ].join('\n'));
@@ -465,7 +470,8 @@ async function main() {
     for (let i = 10; i < 22; i++) list.push(sch(String(i), { sessionsYear: 3 }));
     for (let i = 30; i < 42; i++) list.push(sch(String(i), { sessionsYear: 1 }));
     for (let i = 50; i < 62; i++) list.push(sch(String(i), { sessionsWindow: 1, sessionsYear: 30 }));
-    const text = buildDigest({ today: TODAY, weekOf: '2026-11-30', leadUrl: url, leads: [], opportunities: [], schools: schoolMap(...list) })!;
+    const leads = list.map((x) => lead({ id: `l${x.key}`, name: `School ${x.key}`, schoolNces: x.key }));
+    const text = buildDigest({ today: TODAY, weekOf: '2026-11-30', leadUrl: url, leads, opportunities: leads.map((l) => opp(l.id, 'Pilot Launched', '2026-11-01')), schools: schoolMap(...list) })!;
     const lines = text.split('\n');
     assert.strictEqual(lines.filter((l) => l.startsWith('• ') && l.includes('none since')).length, 10);
     assert.strictEqual(lines.filter((l) => l.startsWith('• ') && l.includes(', was ')).length, 10);
@@ -476,6 +482,12 @@ async function main() {
     const mk = (n: number) => buildDigest({ today: TODAY, weekOf: '2026-11-30', leadUrl: url, leads: [], opportunities: [], schools: schoolMap(sch('1', { schoolName: 'NO LEAD', sessionsWindow: n, sessionsYear: 20, maxTeacherSessionsWindow: n })) })!;
     assert.ok(mk(5).endsWith('Not in Close yet: No Lead. Create a lead so they show up here.'));
     assert.ok(!mk(4).includes('Not in Close yet'));
+  });
+  await check('digest: Do Not Contact leads are left out of every section, stopped or doing well', () => {
+    const leads = [lead({ id: 'l1', name: 'Stopped DNC', schoolNces: '1', status: 'Do Not Contact' }), lead({ id: 'l2', name: 'Busy DNC', schoolNces: '2', status: 'do not contact' }), lead({ id: 'l3', name: 'Customer', schoolNces: '3', status: 'Customer' })];
+    const s = digestSections({ today: TODAY, leads, opportunities: leads.map((l) => opp(l.id, 'Pilot Launched', '2026-11-01')),
+      schools: schoolMap(sch('1', { sessionsYear: 9 }), sch('2', { sessionsWindow: 30, sessionsYear: 30, maxTeacherSessionsWindow: 30 }), sch('3', { sessionsYear: 6 })) });
+    assert.deepStrictEqual([s.stopped.map((d) => d.name), s.top.map((d) => d.name), s.notCustomers, s.onTrack], [['Customer'], [], 0, 0]);
   });
   await check('digest: nothing at all -> no post', () => {
     assert.strictEqual(buildDigest({ today: TODAY, weekOf: '2026-11-30', leadUrl: url, leads: [], opportunities: [], schools: new Map() }), null);
@@ -536,14 +548,13 @@ async function main() {
   const MON_DIGEST = [
     '*School health, week of Dec 7*',
     '',
-    '*Stopped:* a real start, then nothing for 5+ weeks',
-    '• *Private Academy*: 4 sessions, none since Oct 1. 1 teacher. <https://app.close.com/lead/lead_private/|Open in Close>',
-    '',
     '*Going well*',
     '• *No Lead Elementary*: 6 sessions in 5 weeks, 1 of 1 teacher active.',
     '• *Bollinger Canyon Elementary* (San Ramon Valley Unified): 4 sessions, 2 of 2 teachers active.',
     '• *Unchanged School* (San Ramon Valley Unified): 2 sessions, 1 of 1 teacher active.',
     '• 2 schools on track overall.',
+    '',
+    '1 school without an active deal also stopped or slowed down; not listed.', // Private Academy: no deal
     '',
     'Not in Close yet: No Lead Elementary. Create a lead so they show up here.',
   ].join('\n');

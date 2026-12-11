@@ -116,6 +116,7 @@ export interface DigestSections {
   onTrack: number;
   never: DigestSchool[];
   notInClose: DigestSchool[];
+  notCustomers: number; // stopped or slowing, but no active deal on the school or district lead
   recentWeeks: number;
   quietWeeks: number; // calendar weeks in the window, for "nothing for N+ weeks"
 }
@@ -148,6 +149,9 @@ export function dealStage(lead: HealthLead, feedDistrictKey: string, districtLea
   return district[0]?.statusLabel.trim() ?? '';
 }
 
+// Do Not Contact leads are left out of the digest entirely (Katie, 2026-12-10).
+export const doNotContact = (lead: HealthLead | null) => !!lead && /do\s*not\s*contact/i.test(lead.status ?? '');
+
 // A label with "Awaiting Budget" or "Pilot" first, then any other active deal, then none.
 const stageRank = (stage: string) => (!stage ? 2 : /awaiting budget|pilot/i.test(stage) ? 0 : 1);
 const dealsFirst = (a: DigestSchool, b: DigestSchool) =>
@@ -171,7 +175,7 @@ export function digestSections(input: DigestInput): DigestSections {
     if (d) matchedPerDistrict.set(d, (matchedPerDistrict.get(d) ?? 0) + 1);
   }
 
-  const all: DigestSchool[] = [...input.schools.values()].map((s) => {
+  const everyone: DigestSchool[] = [...input.schools.values()].map((s) => {
     const lead = byKey.get(s.key) ?? null;
     const d = normNces(lead?.districtNces);
     const districtName = (districtLeads.get(d) ?? []).find((l) => l.name.trim())?.name.trim() || displayName(s.districtName);
@@ -185,14 +189,21 @@ export function digestSections(input: DigestInput): DigestSections {
       paces: schoolPaces(s, window),
     };
   });
+  const all = everyone.filter((d) => !doNotContact(d.lead));
+  // Stopped and Slowing are for current customers: an active deal on the school or its district.
+  // A past pilot that chose not to buy is not someone to chase (Katie, 2026-12-10).
+  const customer = (d: DigestSchool) => !!d.stage;
+  const stoppedAll = all.filter((d) => d.label === 'Stalled');
+  const slowingAll = all.filter((d) => isSlowing(d.usage, d.paces));
 
-  const slowing = all.filter((d) => isSlowing(d.usage, d.paces)).sort(dealsFirst);
-  const slow = new Set(slowing);
+  const slowing = slowingAll.filter(customer).sort(dealsFirst);
+  const slow = new Set(slowingAll);
   const top = all.filter((d) => d.usage.sessionsWindow > 0 && !slow.has(d)).sort(busiestFirst).slice(0, TOP_SCHOOLS);
   const inTop = new Set(top);
   const days = Math.round((Date.parse(`${window.to}T00:00:00Z`) - Date.parse(`${window.from}T00:00:00Z`)) / 86400000) + 1;
   return {
-    stopped: all.filter((d) => d.label === 'Stalled').sort(dealsFirst),
+    stopped: stoppedAll.filter(customer).sort(dealsFirst),
+    notCustomers: new Set([...stoppedAll, ...slowingAll].filter((d) => !customer(d))).size,
     slowing,
     top,
     fresh: all.filter((d) => !!d.usage.firstSessionDate && d.usage.firstSessionDate >= window.from && d.usage.sessionsYear >= NEW_MIN_SESSIONS && !inTop.has(d) && !slow.has(d)).sort(busiestFirst),
@@ -252,6 +263,7 @@ export function buildDigest(input: DigestInput & { weekOf: string; leadUrl: (lea
   if (well.length) blocks.push(['*Going well*', ...well]);
 
   if (s.never.length) blocks.push([`*Never got going* (1 or 2 sessions): ${names(s.never, NEVER_CAP)}.`]);
+  if (s.notCustomers) blocks.push([`${plural(s.notCustomers, 'school')} without an active deal also stopped or slowed down; not listed.`]);
   if (s.notInClose.length) blocks.push([`Not in Close yet: ${names(s.notInClose, SECTION_CAP)}. Create a lead so they show up here.`]);
 
   if (!blocks.length) return null;
